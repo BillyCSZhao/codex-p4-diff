@@ -73,6 +73,226 @@ class SubagentTurnTest(AuditTestCase):
             self.assertEqual(first["ownershipGeneration"], final["ownershipGeneration"])
             self.assertEqual({entry["turnId"] for entry in final["writers"]}, {"child", "parent"})
 
+    def test_missing_post_lease_expires_without_unrelated_tool_or_stop_renewal(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            path = project / "failed.cpp"
+            path.write_text("original\n", encoding="utf-8")
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "parent")
+            audit.prepare_tool(ctx, self.event(path, "parent", call="failed-patch"))
+            first = audit.read_ownership_registry(ctx)[0]["files"]["failed.cpp"].copy()
+            with mock.patch.object(audit.time, "time", return_value=first["updatedEpoch"] + 1):
+                self.write(ctx, project / "other.cpp", "unrelated\n", "parent")
+                audit.renew_turn_ownership(ctx, "parent")
+                unchanged = audit.read_ownership_registry(ctx)[0]["files"]["failed.cpp"]
+                self.assertEqual(first["leaseUntilEpoch"], unchanged["leaseUntilEpoch"])
+                with self.assertRaises(audit.OwnershipConflict):
+                    audit.prepare_tool(ctx, self.event(path, "parent", call="retry-patch"))
+            with mock.patch.object(audit.time, "time", return_value=first["leaseUntilEpoch"] + 1):
+                audit.renew_turn_ownership(ctx, "parent")
+                audit.prepare_tool(ctx, self.event(path, "parent", call="retry-patch"))
+                second = audit.read_ownership_registry(ctx)[0]["files"]["failed.cpp"]
+                self.assertNotEqual(first["generation"], second["generation"])
+                self.assertEqual(second["writerToolUseId"], "retry-patch")
+                before = audit.load_before_manifest(ctx, "parent")["files"]["failed.cpp"]
+                self.assertEqual(Path(before["snapshotPath"]).read_text(), "original\n")
+                self.assertEqual(before["ownershipGeneration"], first["generation"])
+
+    def test_failed_tool_post_releases_matching_child_and_preserves_partial_write(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            path = project / "partial.cpp"
+            path.write_text("original\n", encoding="utf-8")
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "parent")
+            event = self.event(path, "child", "agent", "failed-write")
+            audit.prepare_tool(ctx, event)
+            path.write_text("written before failure\n", encoding="utf-8")
+            post = self.event(path, "child", "agent", "failed-write")
+            post.update(hook_event_name="PostToolUse", tool_response={"exit_code": 1})
+            audit.finish_tool(ctx, post)
+            owner = audit.read_ownership_registry(ctx)[0]["files"]["partial.cpp"]
+            self.assertFalse(owner["writerBusy"])
+            self.assertFalse(audit.load_session(ctx)["writerTurns"]["child"]["activeTools"])
+            self.write(ctx, path, "retry succeeded\n", "parent")
+            before = audit.load_before_manifest(ctx, "parent")["files"]["partial.cpp"]
+            self.assertEqual(Path(before["snapshotPath"]).read_text(), "original\n")
+            self.assertEqual(self.finalize(ctx, "parent")["status"], "committed")
+
+    def test_normalization_reads_each_owner_manifest_once_per_call(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "parent")
+            for name in ("a.cpp", "b.cpp", "c.cpp"):
+                self.write(ctx, project / name, name, "parent")
+            original_read = audit.read_json_if_exists
+            with mock.patch.object(audit, "read_json_if_exists", wraps=original_read) as read:
+                registry, changed = audit.read_ownership_registry(ctx)
+                self.assertEqual(len(registry["files"]), 3)
+                self.assertFalse(changed)
+                self.assertEqual(sum(call.args[0].name == "before.json" for call in read.call_args_list), 1)
+            manifest = audit.load_before_manifest(ctx, "parent")
+            del manifest["files"]["b.cpp"]
+            audit.atomic_write_json(audit.before_manifest_path(ctx, "parent"), manifest)
+            registry, changed = audit.read_ownership_registry(ctx)
+            self.assertTrue(changed)
+            self.assertNotIn("b.cpp", registry["files"])
+
+    def test_late_failed_post_does_not_release_replacement_writer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "parent")
+            path = project / "shared.cpp"
+            first = self.event(path, "parent", call="old")
+            audit.prepare_tool(ctx, first)
+            owner = audit.read_ownership_registry(ctx)[0]["files"]["shared.cpp"]
+            with mock.patch.object(audit.time, "time", return_value=owner["leaseUntilEpoch"] + 1):
+                audit.prepare_tool(ctx, self.event(path, "parent", call="replacement"))
+                current = audit.read_ownership_registry(ctx)[0]["files"]["shared.cpp"].copy()
+                first.update(hook_event_name="PostToolUse", tool_response={"exit_code": 1})
+                audit.finish_tool(ctx, first)
+                self.assertEqual(audit.read_ownership_registry(ctx)[0]["files"]["shared.cpp"], current)
+                self.assertIn("posttool-ownership-conflict-after-execution", first["_codexP4DiffWarnings"])
+
+    def test_expired_registry_does_not_read_owner_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "parent")
+            audit.prepare_tool(ctx, self.event(project / "old.cpp", "parent"))
+            registry, _ = audit.read_ownership_registry(ctx)
+            owner = registry["files"]["old.cpp"]
+            with mock.patch.object(audit.time, "time", return_value=owner["leaseUntilEpoch"] + 1), mock.patch.object(
+                audit, "read_json_if_exists", side_effect=AssertionError("expired owner read")
+            ):
+                normalized, changed = audit.normalize_ownership_registry(ctx, registry)
+            self.assertTrue(changed)
+            self.assertFalse(normalized["files"])
+
+    def test_long_validation_keeps_completed_current_turn_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            path = project / "long.cpp"
+            path.write_text("before\n", encoding="utf-8")
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "parent")
+            self.write(ctx, path, "first\n", "parent")
+            first = audit.read_ownership_registry(ctx)[0]["files"]["long.cpp"].copy()
+            with mock.patch.object(audit.time, "time", return_value=first["leaseUntilEpoch"] + 1):
+                self.write(ctx, path, "final\n", "parent")
+                second = audit.read_ownership_registry(ctx)[0]["files"]["long.cpp"]
+                self.assertEqual(second["generation"], first["generation"])
+                before = audit.load_before_manifest(ctx, "parent")["files"]["long.cpp"]
+                self.assertEqual(Path(before["snapshotPath"]).read_text(), "before\n")
+            with mock.patch.object(audit.time, "time", return_value=second["leaseUntilEpoch"] + 1):
+                result = self.finalize(ctx, "parent")
+                self.assertEqual(result["status"], "committed")
+                self.assertEqual(result["auditCoverage"], "exact")
+
+    def test_prompt_lock_timeout_recovers_real_request_before_tool(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            with mock.patch.object(audit, "project_lock", side_effect=audit.ProjectLockTimeout("busy")):
+                with self.assertRaises(audit.ProjectLockTimeout):
+                    self.start_turn(ctx, "parent", "真实请求 token=secret-value")
+            pending = list(audit.turn_root(ctx, "parent").glob("pending-prompt-*.json"))
+            self.assertEqual(len(pending), 1)
+            self.assertNotIn("secret-value", pending[0].read_text(encoding="utf-8"))
+            audit.prepare_tool(ctx, self.event(project / "new.cpp", "parent"))
+            self.assertEqual(audit.load_session(ctx)["activeTurnId"], "parent")
+            self.assertIn("真实请求", audit.read_json_if_exists(audit.prompt_record_path(ctx, "parent"), {})["requestText"])
+            self.assertFalse(pending[0].exists())
+
+    def test_old_pending_prompt_cannot_replace_new_current_turn(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            with mock.patch.object(audit, "project_lock", side_effect=audit.ProjectLockTimeout("busy")):
+                with self.assertRaises(audit.ProjectLockTimeout):
+                    self.start_turn(ctx, "old", "old genuine request")
+            self.start_turn(ctx, "new", "new genuine request")
+            audit.prepare_tool(ctx, self.event(project / "late.cpp", "old"))
+            self.assertEqual(audit.load_session(ctx)["activeTurnId"], "new")
+            self.assertEqual(audit.read_json_if_exists(audit.prompt_record_path(ctx, "old"), {})["requestText"], "old genuine request")
+            self.assertNotIn("late.cpp", audit.load_before_manifest(ctx, "new")["files"])
+
+    def test_slow_previous_recovery_cannot_lose_new_prompt(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "old")
+            with mock.patch.object(audit, "retry_previous_turn", side_effect=RuntimeError("hook interrupted")):
+                with self.assertRaises(RuntimeError):
+                    self.start_turn(ctx, "new", "continue actual work")
+            self.assertEqual(audit.load_session(ctx)["activeTurnId"], "new")
+            self.assertTrue(audit.prompt_record_path(ctx, "new").exists())
+            self.assertIn("old", audit.load_session(ctx)["pendingRecoveryTurnIds"])
+
+    def test_same_turn_pending_request_precedes_followup(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            with mock.patch.object(audit, "project_lock", side_effect=audit.ProjectLockTimeout("busy")):
+                with self.assertRaises(audit.ProjectLockTimeout):
+                    self.start_turn(ctx, "parent", "original request")
+            self.start_turn(ctx, "parent", "followup instruction")
+            prompt = audit.read_json_if_exists(audit.prompt_record_path(ctx, "parent"), {})
+            self.assertEqual(prompt["requestText"], "original request")
+            self.assertEqual(prompt["requestUpdates"][0]["requestText"], "followup instruction")
+
+    def test_next_prompt_keeps_long_previous_turn_exact_during_recovery(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "old")
+            self.write(ctx, project / "old.cpp", "completed change\n", "old")
+            first = audit.read_ownership_registry(ctx)[0]["files"]["old.cpp"]
+            with mock.patch.object(audit.time, "time", return_value=first["leaseUntilEpoch"] + 1), mock.patch.object(
+                bridge, "readonly_fstat", return_value=None
+            ):
+                self.start_turn(ctx, "new")
+            self.assertEqual(audit.load_session(ctx)["activeTurnId"], "new")
+            self.assertEqual(audit.load_session(ctx)["turns"]["old"]["status"], "committed")
+            self.assertEqual(audit.load_session(ctx)["turns"]["old"]["auditCoverage"], "exact")
+
+    def test_old_prompt_recovery_never_finalizes_newer_active_turn(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.start_turn(ctx, "new")
+            self.write(ctx, project / "active.cpp", "still working\n", "new")
+            audit.retry_previous_turn(ctx, "older-prompt")
+            self.assertEqual(audit.load_session(ctx)["turns"]["new"]["status"], "active")
+            self.assertEqual(audit.load_session(ctx)["activeTurnId"], "new")
+            self.assertFalse(audit.transaction_path(ctx, "new").exists())
+
+    def test_stop_restores_pending_request_when_no_tool_post_arrives(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            with mock.patch.object(audit, "project_lock", side_effect=audit.ProjectLockTimeout("busy")):
+                with self.assertRaises(audit.ProjectLockTimeout):
+                    self.start_turn(ctx, "parent", "actual pending request")
+            self.assertEqual(self.finalize(ctx, "parent")["status"], "no-changes")
+            self.assertEqual(audit.read_json_if_exists(audit.prompt_record_path(ctx, "parent"), {})["requestText"], "actual pending request")
+
     def test_concurrent_child_writer_and_foreign_session_remain_blocked(self):
         with tempfile.TemporaryDirectory() as temp:
             project = (Path(temp) / "project").resolve()

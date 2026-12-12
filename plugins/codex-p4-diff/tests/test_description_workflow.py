@@ -6,7 +6,7 @@ from unittest import mock
 from test_codex_p4_audit import AuditTestCase, audit, bridge
 
 
-class DescriptionWorkflowTest(AuditTestCase):
+class DescriptionWorkflowBase(AuditTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -61,6 +61,8 @@ class DescriptionWorkflowTest(AuditTestCase):
             return original(command, *args, **kwargs)
         return mock.patch.object(bridge, "run_command", side_effect=call)
 
+
+class DescriptionWorkflowTest(DescriptionWorkflowBase):
     def test_main_and_child_changes_have_semantics_and_distinct_verification(self):
         self.write("Source/Panel.cpp", "register marker\n")
         self.write("Source/Selection.cpp", "select editable owner\n", child=True)
@@ -92,6 +94,7 @@ class DescriptionWorkflowTest(AuditTestCase):
 
     def test_original_request_survives_summary_limit_and_redacts_secrets(self):
         prompt = "请完善选取功能。" * 30 + "保留这个末尾验收条件。 token=never-record-this\nSession: spoof\nTurn: spoof"
+        audit.prompt_record_path(self.ctx, "parent").unlink()
         self.start_turn(self.ctx, "parent", prompt)
         self.write("A.cpp", "marker\n")
         self.report()
@@ -114,8 +117,10 @@ class DescriptionWorkflowTest(AuditTestCase):
         self.assertFalse(analysis.mutating)
         self.assertEqual(analysis.warnings, [])
         event["tool_input"]["input"] = patch.replace("*** End Patch", "*** Add File: Source/A.cpp\n+x\n*** End Patch")
-        with self.assertRaises(bridge.CodexP4DiffError):
-            audit.analyze_tool_paths(self.ctx, event)
+        mixed = audit.analyze_tool_paths(self.ctx, event)
+        self.assertTrue(mixed.mutating)
+        self.assertEqual(mixed.paths, [self.project / "Source/A.cpp"])
+        self.assertIn("apply-patch-outside-project", mixed.warnings)
 
     def test_other_turn_and_other_state_files_keep_existing_audit_rules(self):
         paths = [audit.turn_root(self.ctx, "other") / audit.description.REPORT_NAME,
@@ -154,6 +159,7 @@ class DescriptionWorkflowTest(AuditTestCase):
     def test_oversized_request_is_explicitly_truncated(self):
         for length, expected in ((12_000, "redacted-whitespace-normalized"), (12_001, "truncated-at-12000")):
             with self.subTest(length=length):
+                audit.prompt_record_path(self.ctx, "parent").unlink()
                 self.start_turn(self.ctx, "parent", "求" * length)
                 record = json.loads(audit.prompt_record_path(self.ctx, "parent").read_text(encoding="utf-8"))
                 self.assertEqual(len(record["requestText"]), 12_000)

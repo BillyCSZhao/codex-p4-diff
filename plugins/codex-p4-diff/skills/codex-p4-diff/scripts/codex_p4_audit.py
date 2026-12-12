@@ -18,6 +18,7 @@ import stat
 import sys
 import tempfile
 import time
+import traceback
 from typing import Any, Iterable
 
 import codex_p4_diff as bridge
@@ -62,6 +63,12 @@ class AuditError(RuntimeError):
 
 class ProjectLockTimeout(AuditError):
     """Raised when a bounded local audit lock cannot be acquired."""
+
+
+class IndexLockBusy(AuditError):
+    """Git ref and note can be durable even when the index is unavailable."""
+
+    pending: dict[str, Any] | None = None
 
 
 class HookSkip(RuntimeError):
@@ -271,7 +278,9 @@ def project_lock(
 def redact_summary(text: str, limit: int = 180) -> str:
     value = re.sub(r"\s+", " ", text).strip()
     patterns = [
-        (r"(?i)\b(token|password|secret)\s*[=:]\s*[^\s,;]+", r"\1=<redacted>"),
+        (r"(?i)(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}", "<redacted>"),
+        (r'''(?i)\b(token|password|secret|api[_-]?key|access[_-]?token)(?:\\?["'])?\s*[=:：]\s*(?:\\?["'][^"'\r\n]*?(?:\\?["']|$)|[^\s,;"'\\}]+)''', r"\1=<redacted>"),
+        (r'''(密码|口令|密钥)(?:\\?["'])?\s*(?:[=:：]|是|为)?\s*(?:\\?["'][^"'\r\n]*?(?:\\?["']|$)|[^\s,;，；"'\\}]+)''', r"\1=<redacted>"),
         (r"(?i)Bearer\s+[^\s,;]+", "Bearer <redacted>"),
     ]
     for pattern, replacement in patterns:
@@ -384,8 +393,12 @@ def session_structure_is_valid(session: Any) -> bool:
     state_warnings = session.get("stateWarnings", [])
     active_turn_id = session.get("activeTurnId")
     next_sequence = session.get("nextSequence")
+    continuations = session.get("descriptionContinuations", {})
     if (
         not isinstance(turns, dict)
+        or not isinstance(continuations, dict)
+        or any(not isinstance(key, str) or not isinstance(value, str) or value not in turns
+               for key, value in continuations.items())
         or type(next_sequence) is not int
         or next_sequence < 1
         or (active_turn_id is not None and not isinstance(active_turn_id, str))
@@ -458,7 +471,7 @@ def normalize_turn_id(ctx: AuditContext, event: dict[str, Any], session: dict[st
         return routed
     explicit = str(event.get("turn_id") or "").strip()
     if explicit:
-        return explicit
+        return session.get("descriptionContinuations", {}).get(explicit, explicit) if not event.get("agent_id") else explicit
     active = str(session.get("activeTurnId") or "").strip()
     if active:
         return active
@@ -524,8 +537,8 @@ def route_writer_turn(
             "turnId": writer_turn, "agentId": writer.get("agentId"),
         }
     else:
-        audit_turn = writer_turn or normalize_turn_id(ctx, event, session)
-        event["_codexP4DiffWriter"] = {"turnId": audit_turn, "agentId": None}
+        audit_turn = session.get("descriptionContinuations", {}).get(writer_turn, writer_turn) or normalize_turn_id(ctx, {}, session)
+        event["_codexP4DiffWriter"] = {"turnId": writer_turn or audit_turn, "agentId": None}
         if audit_turn != active and audit_turn not in turns:
             turns[audit_turn] = {
                 "status": "active", "startedAt": utc_now(), "auditRole": "unregistered-writer",
@@ -785,7 +798,9 @@ def resolve_candidate_path(ctx: AuditContext, value: str, cwd: Path) -> Path | N
     return resolved
 
 
-def parse_apply_patch_paths(command: str, cwd: Path, project_root: Path) -> list[Path]:
+def parse_apply_patch_paths(
+    command: str, cwd: Path, project_root: Path, *, warnings: list[str] | None = None,
+) -> list[Path]:
     paths: list[Path] = []
     for line in command.splitlines():
         match = re.match(r"^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$", line)
@@ -800,6 +815,11 @@ def parse_apply_patch_paths(command: str, cwd: Path, project_root: Path) -> list
         try:
             resolved.relative_to(project_root.resolve())
         except ValueError as exc:
+            # The host can edit more than one workspace in the same patch.
+            # Never let a foreign target drop ownership checks on local siblings.
+            if warnings is not None:
+                warnings.append("apply-patch-outside-project")
+                continue
             raise bridge.CodexP4DiffError(f"apply_patch 路径越出项目目录：{candidate}") from exc
         if resolved not in paths:
             paths.append(resolved)
@@ -926,6 +946,16 @@ def shell_tokens(command: str, dialect: str = "powershell") -> list[ShellToken]:
             index += 1
             continue
 
+        if dialect == "powershell" and command.startswith(("@'\n", '@"\n', "@'\r\n", '@"\r\n'), index):
+            # Quotes and operators inside a here-string are data, not shell syntax.
+            flush()
+            delimiter = command[index + 1] + "@"
+            start = command.index("\n", index) + 1
+            end = re.search(r"(?m)^" + re.escape(delimiter), command[start:])
+            stop = start + end.start() if end else len(command)
+            tokens.append(ShellToken(command[start:stop], quoted=True))
+            index = stop + len(delimiter) if end else stop
+            continue
         if dialect == "powershell" and command.startswith("<#", index):
             flush()
             end = command.find("#>", index + 2)
@@ -1786,7 +1816,7 @@ def analyze_tool_paths(ctx: AuditContext, event: dict[str, Any]) -> ToolPathAnal
             if (active_turn and session_structure_is_valid(metadata_session)
                     and metadata_session.get("sessionId") == ctx.session_id
                     and metadata_session.get("turns", {}).get(active_turn, {}).get("status") == "active"
-                    and str(event.get("turn_id") or active_turn) == active_turn
+                    and normalize_turn_id(ctx, event, metadata_session) == active_turn
                     and not transaction_path(ctx, active_turn).exists()):
                 report_path = turn_root(ctx, active_turn) / description.REPORT_NAME
                 # Only this turn's report is metadata; mixed patches and other State writes remain audited.
@@ -1800,8 +1830,8 @@ def analyze_tool_paths(ctx: AuditContext, event: dict[str, Any]) -> ToolPathAnal
         patch_text = str(
             tool_input.get("patch") or tool_input.get("input") or tool_input.get("command") or ""
         )
-        paths.extend(parse_apply_patch_paths(patch_text, cwd, ctx.project_root))
-        if patch_text and not paths:
+        paths.extend(parse_apply_patch_paths(patch_text, cwd, ctx.project_root, warnings=warnings))
+        if patch_text and not paths and not warnings:
             warnings.append("apply-patch-target-unresolved")
     for value in walk_path_values(tool_input):
         path = resolve_candidate_path(ctx, value, cwd)
@@ -1810,7 +1840,15 @@ def analyze_tool_paths(ctx: AuditContext, event: dict[str, Any]) -> ToolPathAnal
     if tool_name in {"Bash", "shell_command", "exec_command"}:
         command = str(tool_input.get("command") or tool_input.get("cmd") or "")
         shell_name = Path(str(tool_input.get("shell") or "")).stem.lower()
-        dialect = "posix" if tool_name == "Bash" or shell_name in {"bash", "sh", "zsh"} else "powershell"
+        if shell_name in {"powershell", "pwsh"}:
+            dialect = "powershell"
+        elif shell_name in {"bash", "sh", "zsh"}:
+            dialect = "posix"
+        elif os.name == "nt" and re.search(r'''(?m)(?:^|[\s=|(])@["']\r?\n''', command):
+            # Some Windows hosts label native PowerShell executions as Bash.
+            dialect = "powershell"
+        else:
+            dialect = "posix" if tool_name == "Bash" else "powershell"
         shell = analyze_shell_command(ctx, command, cwd, dialect)
         mutating = shell.mutating
         for path in shell.paths:
@@ -2235,19 +2273,25 @@ def legacy_session_root(ctx: AuditContext, session_id: str) -> Path:
 
 
 def owner_manifest_entry(
-    ctx: AuditContext, relative: str, current: dict[str, Any]
+    ctx: AuditContext, relative: str, current: dict[str, Any],
+    *, manifests: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     session_id = str(current.get("sessionId") or "")
     turn_id = str(current.get("turnId") or "")
     if not session_id or not turn_id:
         return None
-    manifest = read_json_if_exists(
-        legacy_session_root(ctx, session_id)
-        / "turns"
-        / bridge.sanitize_component(turn_id, 96)
-        / "before.json",
-        {"files": {}},
-    )
+    owner = (session_id, turn_id)
+    manifest = manifests.get(owner) if manifests is not None else None
+    if manifest is None:
+        manifest = read_json_if_exists(
+            legacy_session_root(ctx, session_id)
+            / "turns"
+            / bridge.sanitize_component(turn_id, 96)
+            / "before.json",
+            {"files": {}},
+        )
+        if manifests is not None:
+            manifests[owner] = manifest
     files = manifest.get("files", {}) if isinstance(manifest, dict) else {}
     if not isinstance(files, dict):
         return None
@@ -2333,6 +2377,10 @@ def normalize_ownership_registry(
     else:
         epoch = new_ownership_epoch()
         changed = True
+    manifests: dict[tuple[str, str], dict[str, Any]] = {}
+    sessions: dict[str, dict[str, Any]] = {}
+    now_epoch = time.time()
+    project_root = ctx.project_root.resolve()
     for stored_path, current in records.items():
         if not isinstance(current, dict):
             changed = True
@@ -2353,22 +2401,38 @@ def normalize_ownership_registry(
                 or not math.isfinite(float(value))
             ):
                 raise AuditError(f"本地所有权 {field} 无效：{stored_path}")
+        lease_until = current.get("leaseUntilEpoch", float(current.get("updatedEpoch") or 0) + OWNERSHIP_LEASE_SECONDS)
+        if lease_until <= now_epoch:
+            session_id = current["sessionId"]
+            if not current.get("writerBusy") and session_id not in sessions:
+                sessions[session_id] = read_json_if_exists(
+                    legacy_session_root(ctx, session_id) / "session.json", {}
+                )
+            owner_session = sessions.get(session_id, {})
+            # Completed tools may wait for a long build in the current user turn.
+            if (current.get("writerBusy") or not isinstance(owner_session, dict)
+                    or owner_session.get("status") == "ended"
+                    or not current.get("turnId")
+                    or (owner_session.get("activeTurnId") != current.get("turnId")
+                        and current.get("turnId") not in owner_session.get("pendingRecoveryTurnIds", []))):
+                changed = True
+                continue
         relative = str(current.get("path") or stored_path).replace("\\", "/")
         try:
             candidate = (ctx.project_root / Path(relative)).resolve()
-            candidate.relative_to(ctx.project_root.resolve())
+            candidate.relative_to(project_root)
         except (OSError, ValueError):
             changed = True
             continue
         session_id = str(current.get("sessionId") or "")
-        session_root = legacy_session_root(ctx, session_id)
-        legacy_session = read_json_if_exists(session_root / "session.json", {})
-        active_turn_id = (
-            str(legacy_session.get("activeTurnId") or "")
-            if isinstance(legacy_session, dict)
-            else ""
-        )
-        turn_id = str(current.get("turnId") or active_turn_id)
+        turn_id = str(current.get("turnId") or "")
+        if not turn_id:
+            if session_id not in sessions:
+                sessions[session_id] = read_json_if_exists(
+                    legacy_session_root(ctx, session_id) / "session.json", {}
+                )
+            legacy_session = sessions[session_id]
+            turn_id = str(legacy_session.get("activeTurnId") or "") if isinstance(legacy_session, dict) else ""
         current["turnId"] = turn_id
         current["path"] = relative
         if "leaseUntilEpoch" not in current:
@@ -2376,7 +2440,7 @@ def normalize_ownership_registry(
                 float(current.get("updatedEpoch") or 0) + OWNERSHIP_LEASE_SECONDS
             )
             changed = True
-        if not turn_id or owner_manifest_entry(ctx, relative, current) is None:
+        if not turn_id or owner_manifest_entry(ctx, relative, current, manifests=manifests) is None:
             changed = True
             continue
         key = ownership_key(relative)
@@ -2525,15 +2589,12 @@ def claim_paths(
         raise AuditError("本地所有权 epoch 无效")
     now_epoch = time.time()
     lease_until = now_epoch + OWNERSHIP_LEASE_SECONDS
-    for current in records.values():
-        if (
-            isinstance(current, dict)
-            and current.get("sessionId") == ctx.session_id
-            and current.get("turnId") == turn_id
-        ):
-            current["updatedAt"] = utc_now()
-            current["updatedEpoch"] = now_epoch
-            current["leaseUntilEpoch"] = lease_until
+    if session.get("activeTurnId") == turn_id:
+        for current in records.values():
+            if (current.get("sessionId") == ctx.session_id and current.get("turnId") == turn_id
+                    and not current.get("writerBusy")):
+                current["updatedEpoch"] = now_epoch
+                current["leaseUntilEpoch"] = lease_until
     claimed: dict[str, str] = {}
     superseded_paths: list[str] = []
     for path in paths:
@@ -2541,7 +2602,8 @@ def claim_paths(
         key = ownership_key(relative)
         current = records.get(key)
         writer_conflict = False
-        if isinstance(current, dict) and owner_record_is_live(ctx, relative, current, now_epoch):
+        current_live = isinstance(current, dict) and owner_record_is_live(ctx, relative, current, now_epoch)
+        if current_live:
             current_session = current.get("sessionId")
             current_turn = current.get("turnId")
             foreign_claim = current_session != ctx.session_id or (
@@ -2549,6 +2611,8 @@ def claim_paths(
             )
             if foreign_claim and allow_live_supersede:
                 superseded_paths.append(relative)
+                claimed[relative] = ownership_generation_token(epoch)
+                continue
             elif current_session != ctx.session_id:
                 raise OwnershipConflict(
                     f"文件正由另一个 Codex 会话记录：{relative} "
@@ -2576,8 +2640,10 @@ def claim_paths(
                     )
                 if writer_conflict:
                     superseded_paths.append(relative)
+                    claimed[relative] = ownership_generation_token(epoch)
+                    continue
         same_claim = (
-            isinstance(current, dict)
+            current_live
             and current.get("sessionId") == ctx.session_id
             and current.get("turnId") == turn_id
             and isinstance(current.get("generation"), str)
@@ -2666,13 +2732,16 @@ def renew_turn_ownership(ctx: AuditContext, turn_id: str) -> dict[str, str]:
     ):
         registry, normalized = read_ownership_registry(ctx)
         records = registry.setdefault("files", {})
+        session = load_session(ctx)
         now_epoch = time.time()
         changed = normalized
-        for current in records.values():
+        for relative, current in records.items():
             if (
                 isinstance(current, dict)
                 and current.get("sessionId") == ctx.session_id
                 and current.get("turnId") == turn_id
+                and not current.get("writerBusy")
+                and session.get("activeTurnId") == turn_id
             ):
                 current["updatedAt"] = utc_now()
                 current["updatedEpoch"] = now_epoch
@@ -3032,24 +3101,50 @@ def staged_turn_paths(ctx: AuditContext, parent: str, paths: list[str]) -> set[s
     }
 
 
+def read_git_entries(
+    ctx: AuditContext, paths: Iterable[str], *, commit: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict[str, str | None]:
+    # Batch literal paths, including spaces, tabs and glob characters. A Git
+    # failure must not be interpreted as proof that a staged entry is absent.
+    entries: dict[str, str | None] = dict.fromkeys(paths)
+    names = list(entries)
+    command = (["ls-tree", "-z", commit] if commit is not None
+               else ["ls-files", "--stage", "-z"])
+    start = 0
+    while start < len(names):
+        end = start
+        size = 0
+        while end < len(names) and size < 12000:
+            size += len(names[end].encode("utf-8", "surrogateescape")) + 3
+            end += 1
+        result = bridge.run_command(
+            [ctx.git_exe, "-C", str(ctx.history_root), "--literal-pathspecs",
+             *command, "--", *names[start:end]], env=env,
+        )
+        for row in result.stdout.split(b"\0"):
+            if not row:
+                continue
+            meta, raw = row.split(b"\t", 1)
+            name = raw.decode("utf-8", "surrogateescape")
+            if name not in entries:
+                continue
+            mode, second, third = meta.split()
+            if commit is None and third != b"0":
+                raise AuditError(f"Git 暂存区存在未合并条目：{name}")
+            if mode != b"100644":
+                raise AuditError(f"不支持自动替换此 Git 文件模式：{name}")
+            entries[name] = (third if commit is not None else second).decode("ascii")
+        start = end
+    return entries
+
+
 def index_entries(
     ctx: AuditContext,
     paths: Iterable[str],
     env: dict[str, str] | None = None,
 ) -> dict[str, str | None]:
-    entries: dict[str, str | None] = {}
-    for path in paths:
-        completed = bridge.run_command(
-            [ctx.git_exe, "-C", str(ctx.history_root), "rev-parse", f":{path}"],
-            env=env,
-            check=False,
-        )
-        entries[path] = (
-            completed.stdout.decode("ascii", errors="replace").strip()
-            if completed.returncode == 0
-            else None
-        )
-    return entries
+    return read_git_entries(ctx, paths, env=env)
 
 
 def commit_tree_from_entries(
@@ -3125,36 +3220,19 @@ def sync_main_index(
     index_file: Path | None = None,
 ) -> None:
     env = {**os.environ, "GIT_INDEX_FILE": str(index_file)} if index_file else None
+    if not entries:
+        return
+    oid_length = next((len(oid) for oid in entries.values() if oid), None)
+    if oid_length is None:
+        fmt = bridge.run_command([ctx.git_exe, "-C", str(ctx.history_root),
+                                  "rev-parse", "--show-object-format"]).stdout.strip()
+        oid_length = 64 if fmt == b"sha256" else 40
+    records = bytearray()
     for path, blob in sorted(entries.items()):
-        if blob is None:
-            bridge.run_command(
-                [
-                    ctx.git_exe,
-                    "-C",
-                    str(ctx.history_root),
-                    "update-index",
-                    "--force-remove",
-                    "--",
-                    path,
-                ],
-                env=env,
-                check=False,
-            )
-            continue
-        bridge.run_command(
-            [
-                ctx.git_exe,
-                "-C",
-                str(ctx.history_root),
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "100644",
-                blob,
-                path,
-            ],
-            env=env,
-        )
+        mode = "0" if blob is None else "100644"
+        records.extend(f"{mode} {blob or '0' * oid_length}\t{path}\0".encode("utf-8", "surrogateescape"))
+    bridge.run_command([ctx.git_exe, "-C", str(ctx.history_root), "update-index", "-z", "--index-info"],
+                       env=env, input_bytes=bytes(records))
 
 
 def index_lock_identity(path: Path) -> dict[str, int] | None:
@@ -3201,7 +3279,7 @@ def index_lock_owner_exited(pid: int) -> bool:
 def recover_owned_index_lock(ctx: AuditContext, lock_path: Path, owner_path: Path) -> bool:
     """Called only under the index-owner OS lease; unknown Git locks stay untouched."""
     owner = read_json_if_exists(owner_path, {})
-    if not isinstance(owner, dict) or owner.get("schemaVersion") != 1:
+    if not isinstance(owner, dict) or owner.get("schemaVersion") not in (1, 2):
         return False
     if (
         owner.get("historyRoot") != os.path.normcase(str(ctx.history_root.resolve()))
@@ -3212,7 +3290,16 @@ def recover_owned_index_lock(ctx: AuditContext, lock_path: Path, owner_path: Pat
     ):
         return False
     identity = index_lock_identity(lock_path)
-    if identity is None or owner.get("identity") != identity or not index_lock_owner_exited(owner["pid"]):
+    if identity is None:
+        return False
+    witness = None
+    if owner["schemaVersion"] == 2:
+        witness = lock_path.parent / f"codex-index-{owner['token']}.tmp"
+        if not same_lock_file(witness, lock_path, owner.get("identity")):
+            return False
+    elif owner.get("identity") != identity:
+        return False
+    if not index_lock_owner_exited(owner["pid"]):
         return False
     # Recheck after the process query so an externally replaced lock is not removed.
     if index_lock_identity(lock_path) != identity:
@@ -3223,8 +3310,21 @@ def recover_owned_index_lock(ctx: AuditContext, lock_path: Path, owner_path: Pat
         pass
     except OSError:
         return False
+    if witness is not None:
+        witness.unlink(missing_ok=True)
     owner_path.unlink(missing_ok=True)
     return True
+
+
+def same_lock_file(witness: Path, lock: Path, recorded: Any) -> bool:
+    # Linking and writing can change ctime. A live second name pins the
+    # file ID across both operations, even on filesystems with name tunneling.
+    if not isinstance(recorded, dict):
+        return False
+    source, current = index_lock_identity(witness), index_lock_identity(lock)
+    return bool(source and current and all(
+        recorded.get(key) == source[key] == current[key] for key in ("device", "inode")
+    ))
 
 
 def sync_main_index_safely(
@@ -3233,6 +3333,8 @@ def sync_main_index_safely(
     expected_entries: dict[str, str | None],
     candidate_entries: dict[str, str | None] | None = None,
 ) -> list[str]:
+    if not target_entries:
+        return []
     # Unlike index.lock, this kernel lease is released even when a hook is killed.
     # It is separate from the caller's .project.lock to avoid reentrant locking.
     with project_lock(ctx.state_root, lock_name=".index-owner.lock"):
@@ -3249,35 +3351,40 @@ def sync_main_index_with_owner(
     index_path = git_dir / "index"
     lock_path = git_dir / "index.lock"
     owner_path = ctx.state_root / "index-lock-owner.json"
-    deadline = time.monotonic() + PROJECT_LOCK_WAIT_SECONDS
-    while True:
-        try:
-            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError as exc:
-            if recover_owned_index_lock(ctx, lock_path, owner_path):
-                continue
-            if time.monotonic() >= deadline:
-                raise AuditError(f"等待 Git index 锁超时：{lock_path}") from exc
-            time.sleep(0.05)
-            continue
-        else:
-            break
-
+    deadline = time.monotonic() + min(PROJECT_LOCK_WAIT_SECONDS, 0.5)
     temporary_index: Path | None = None
-    committed = False
-    identity = index_lock_identity(lock_path)
+    descriptor = None
+    committed = acquired = False
+    token = os.urandom(16).hex()
+    private = git_dir / f"codex-index-{token}.tmp"
     owner = {
-        "schemaVersion": 1,
-        "token": os.urandom(16).hex(),
-        "pid": os.getpid(),
+        "schemaVersion": 2, "token": token, "pid": os.getpid(),
         "historyRoot": os.path.normcase(str(ctx.history_root.resolve())),
-        "lockPath": os.path.normcase(str(lock_path.resolve())),
-        "identity": identity,
+        "lockPath": os.path.normcase(str(lock_path.absolute())),
     }
+    private.touch(mode=0o600, exist_ok=False)
     try:
-        os.close(descriptor)
-        descriptor = None
-        atomic_write_json(owner_path, owner)
+        identity = index_lock_identity(private)
+        if not identity:
+            raise AuditError("无法验证 Git 索引锁文件身份")
+        while True:
+            try:
+                if lock_path.exists():
+                    raise FileExistsError(str(lock_path))
+                if "identity" not in owner:
+                    owner["identity"] = identity
+                    atomic_write_json(owner_path, owner)
+                # Atomic no-replace publication. Even a kill at the next
+                # instruction leaves a verifiable owner and a live witness.
+                os.link(private, lock_path)
+                acquired = True
+                break
+            except FileExistsError as exc:
+                if recover_owned_index_lock(ctx, lock_path, owner_path):
+                    continue
+                if time.monotonic() >= deadline:
+                    raise IndexLockBusy(f"等待 Git index 锁超时：{lock_path}") from exc
+                time.sleep(0.05)
         ctx.session_root.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(
             prefix="git-main-index-", dir=str(ctx.session_root)
@@ -3297,7 +3404,9 @@ def sync_main_index_with_owner(
             unchanged_after_candidate = (
                 candidate_entries is None or candidate_entries.get(path) == target
             )
-            if current.get(path) == target or (
+            if current.get(path) == target:
+                continue
+            if (
                 current.get(path) == expected_entries.get(path) and unchanged_after_candidate
             ):
                 safe[path] = target
@@ -3306,12 +3415,15 @@ def sync_main_index_with_owner(
         if not safe:
             return skipped
         sync_main_index(ctx, safe, temporary_index)
-        shutil.copyfile(temporary_index, lock_path)
-        owner["identity"] = index_lock_identity(lock_path)
-        atomic_write_json(owner_path, owner)
+        if not same_lock_file(private, lock_path, identity):
+            raise IndexLockBusy(f"Git 索引锁已被替换：{lock_path}")
+        # Write via the private name, never truncate a replacement Git lock.
+        shutil.copyfile(temporary_index, private)
         replace_deadline = time.monotonic() + PROJECT_LOCK_WAIT_SECONDS
         while True:
             try:
+                if not same_lock_file(private, lock_path, identity):
+                    raise IndexLockBusy(f"Git 索引锁已被替换：{lock_path}")
                 os.replace(lock_path, index_path)
                 break
             except PermissionError:
@@ -3328,12 +3440,9 @@ def sync_main_index_with_owner(
                 temporary_index.unlink()
             except FileNotFoundError:
                 pass
-        if not committed:
-            current = index_lock_identity(lock_path)
-            if current is not None and identity is not None and (
-                current["device"], current["inode"]
-            ) == (identity["device"], identity["inode"]):
-                lock_path.unlink(missing_ok=True)
+        if acquired and not committed and same_lock_file(private, lock_path, identity):
+            lock_path.unlink(missing_ok=True)
+        private.unlink(missing_ok=True)
         remaining_owner = read_json_if_exists(owner_path, {})
         if isinstance(remaining_owner, dict) and remaining_owner.get("token") == owner["token"]:
             owner_path.unlink(missing_ok=True)
@@ -3359,18 +3468,7 @@ def attach_audit_note(ctx: AuditContext, commit: str, record: dict[str, Any]) ->
 
 
 def entries_at_commit(ctx: AuditContext, commit: str, paths: Iterable[str]) -> dict[str, str | None]:
-    entries: dict[str, str | None] = {}
-    for path in paths:
-        completed = bridge.run_command(
-            [ctx.git_exe, "-C", str(ctx.history_root), "rev-parse", f"{commit}:{path}"],
-            check=False,
-        )
-        entries[path] = (
-            completed.stdout.decode("ascii", errors="replace").strip()
-            if completed.returncode == 0
-            else None
-        )
-    return entries
+    return read_git_entries(ctx, paths, commit=commit)
 
 
 def commit_is_ancestor(ctx: AuditContext, ancestor: str, descendant: str) -> bool:
@@ -3397,6 +3495,9 @@ def turn_commit_message(ctx: AuditContext, event_record: dict[str, Any]) -> str:
             subject, "", *description.body_lines(event_record),
             f"Request: {event_record.get('requestText') or event_record.get('promptSummary') or 'Codex file changes'}",
             f"Request-Capture: {event_record.get('requestCapture') or 'legacy-summary-only'}",
+            *[f"Request-Update: {item['requestText']}" for item in event_record.get("requestUpdates", [])],
+            *([f"Request-Updates-Omitted: {event_record['requestUpdatesOmitted']}"]
+              if event_record.get("requestUpdatesOmitted") else []),
             f"Prompt-SHA256: {event_record.get('promptSha256') or '-'}",
             f"Change-Summary-Source: {event_record['changeSummarySource']}",
             f"Description-Status: {event_record['descriptionStatus']}",
@@ -3513,13 +3614,11 @@ def prepare_turn_transaction(
         change["historyState"] = history_state
 
     summary_record = build_change_summary(ctx, turn_id, stop_event, changes)
-    if summary_record["changeSummarySource"] == "structured-ai" and (
-        re.sub(r"[\s。.!！]+", "", summary_record["changeSummary"]).casefold()
-        == re.sub(r"[\s。.!！]+", "", str(prompt.get("summary") or "")).casefold()
-    ):
-        summary_record.update(changeSummary=fallback_change_summary(changes),
-                              changeSummarySource="files", descriptionStatus="request-copy",
-                              changeDescription=None)
+    description.reject_request_copy(summary_record, str(prompt.get("summary") or ""), changes, fallback_change_summary)
+    description.require_report(ctx, turn_id, changes, patches, summary_record, stop_event)
+    if summary_record.get("descriptionVersion") == 1:
+        summary_record["descriptionResultVersion"] = 1
+        summary_record["descriptionResultPath"] = str(turn_root(ctx, turn_id) / description.RESULT_NAME)
     warning_records = coverage_warnings(ctx, turn_id)
     warning_codes = sorted(
         {str(item.get("code") or "") for item in warning_records if item.get("code")}
@@ -3539,6 +3638,8 @@ def prepare_turn_transaction(
         "promptSummary": prompt.get("summary"),
         "requestText": prompt.get("requestText"),
         "requestCapture": prompt.get("requestCapture"),
+        "requestUpdates": prompt.get("requestUpdates", []),
+        "requestUpdatesOmitted": prompt.get("requestUpdatesOmitted", 0),
         "promptSha256": prompt.get("sha256"),
         "promptRecordedAt": prompt.get("recordedAt"),
         "recordedAt": utc_now(),
@@ -3588,6 +3689,7 @@ def prepare_turn_transaction(
     }
     queue_turn_recovery(ctx, session, turn_id, "transaction-prepared")
     atomic_write_json(transaction_path(ctx, turn_id), transaction)
+    description.save_result(ctx, turn_id, event_record)
     return transaction
 
 
@@ -3645,6 +3747,7 @@ def rebase_prepared_transaction(
         )
         description.invalidate(audit_record, "recovery-drifted", fallback_change_summary)
         if audit_record.get("descriptionVersion") == 1:
+            transaction["summaryRecord"].pop("changeGoal", None)
             for key in ("changeSummary", "changeSummarySource", "descriptionStatus", "changeDescription"):
                 transaction["summaryRecord"][key] = audit_record[key]
     message = turn_commit_message(ctx, audit_record)
@@ -3662,6 +3765,7 @@ def rebase_prepared_transaction(
         }
     )
     atomic_write_json(transaction_path(ctx, turn_id), transaction)
+    description.save_result(ctx, turn_id, audit_record)
     return transaction
 
 
@@ -3670,6 +3774,7 @@ def resume_turn_transaction(
 ) -> tuple[str, str, dict[str, Any]]:
     candidate = str(transaction["candidateCommit"])
     if transaction.get("phase") == "complete":
+        description.save_result(ctx, turn_id, transaction["auditRecord"])
         return candidate, str(transaction["auditNotesRef"]), dict(transaction["summaryRecord"])
 
     transaction["attempts"] = int(transaction.get("attempts") or 0) + 1
@@ -3721,12 +3826,17 @@ def resume_turn_transaction(
         current_head = current_history_head(ctx)
         target_entries = entries_at_commit(ctx, current_head, update_paths)
         candidate_entries = entries_at_commit(ctx, candidate, update_paths)
-        skipped = sync_main_index_safely(
-            ctx,
-            target_entries,
-            dict(transaction.get("indexBefore") or {}),
-            candidate_entries,
-        )
+        try:
+            skipped = sync_main_index_safely(
+                ctx, target_entries, dict(transaction.get("indexBefore") or {}), candidate_entries,
+            )
+        except IndexLockBusy as exc:
+            # Queue under the project lease, before another session can finish
+            # this transaction. Never regress a completed turn to pending.
+            release_failed_turn(ctx, turn_id, exc, status="index-sync-pending")
+            exc.pending = {"status": "index-sync-pending", "commit": candidate,
+                           "turnId": turn_id, "lockPath": str(ctx.history_root / ".git" / "index.lock")}
+            raise
         if skipped:
             record_transaction_warning(
                 transaction, "index-changed-paths-left-untouched", skipped
@@ -3742,6 +3852,7 @@ def resume_turn_transaction(
         transaction["completedAt"] = utc_now()
         transaction["updatedAt"] = utc_now()
         atomic_write_json(transaction_path(ctx, turn_id), transaction)
+    description.save_result(ctx, turn_id, transaction["auditRecord"])
     return candidate, str(transaction["auditNotesRef"]), dict(transaction["summaryRecord"])
 
 
@@ -4050,18 +4161,24 @@ def release_failed_turn(
 
 
 def retry_previous_turn(ctx: AuditContext, next_turn_id: str | None) -> dict[str, Any] | None:
+    # SessionEnd has only three seconds including interpreter and P4 startup.
+    # Do not start unrelated backlogs on shutdown. A prompt can make bounded
+    # progress without monopolizing the hook or losing pending markers.
+    deadline = time.monotonic() + (8.0 if next_turn_id else 0.75)
     with project_lock(
         ctx.state_root, lock_name=".state.lock", wait_seconds=TOOL_LOCK_WAIT_SECONDS
     ):
         session = load_session(ctx)
-        excluded = str(next_turn_id or "")
+        excluded = {str(next_turn_id or "")}
+        if next_turn_id:
+            excluded.add(str(session.get("activeTurnId") or ""))
         discover_turn_transactions(ctx, session)
         candidates: dict[tuple[str, str], tuple[AuditContext, str]] = {}
 
         def add_candidate(candidate_ctx: AuditContext, turn_id: str) -> None:
             if (
                 candidate_ctx.session_id == ctx.session_id
-                and turn_id == excluded
+                and turn_id in excluded
             ):
                 return
             candidates.setdefault(
@@ -4076,7 +4193,7 @@ def retry_previous_turn(ctx: AuditContext, next_turn_id: str | None) -> dict[str
         )
         if (
             active
-            and active != excluded
+            and active not in excluded
             and active_status in {"active", "commit-deferred", "commit-failed"}
         ):
             add_candidate(ctx, active)
@@ -4084,7 +4201,7 @@ def retry_previous_turn(ctx: AuditContext, next_turn_id: str | None) -> dict[str
             normalized = str(turn_id or "")
             if (
                 normalized
-                and normalized != excluded
+                and normalized not in excluded
                 and str(turn_state.get("status") or "") != "committed"
                 and (
                     transaction_path(ctx, normalized).is_file()
@@ -4092,13 +4209,30 @@ def retry_previous_turn(ctx: AuditContext, next_turn_id: str | None) -> dict[str
                 )
             ):
                 add_candidate(ctx, normalized)
+        save_session(ctx, session)
+    if next_turn_id:
+        # Read the project queue outside the hot ownership lock. Finalization
+        # re-reads the session and transaction under the project lock.
         for candidate_ctx, turn_id in global_recovery_markers(ctx):
             add_candidate(candidate_ctx, turn_id)
-        save_session(ctx, session)
     if not candidates:
         return None
+    lock_path = ctx.history_root / ".git" / "index.lock"
+    if lock_path.exists():
+        try:
+            with project_lock(ctx.state_root, lock_name=".index-owner.lock", wait_seconds=TOOL_LOCK_WAIT_SECONDS):
+                recover_owned_index_lock(ctx, lock_path, ctx.state_root / "index-lock-owner.json")
+        except (AuditError, OSError):
+            pass
+        if lock_path.exists():
+            # One blocked index affects the whole batch; do not wait once per old turn.
+            return {"status": "recovery-blocked-index-lock", "pendingCount": len(candidates),
+                    "lockPath": str(lock_path)}
     results: list[dict[str, Any]] = []
     for candidate_ctx, previous in candidates.values():
+        if results and time.monotonic() >= deadline:
+            return {"status": "recovery-budget-exhausted", "results": results,
+                    "remainingCount": len(candidates) - len(results)}
         try:
             result = finalize_turn(
                 candidate_ctx,
@@ -4125,43 +4259,107 @@ def retry_previous_turn(ctx: AuditContext, next_turn_id: str | None) -> dict[str
                 "error": str(exc),
             }
         results.append(result)
+        if result.get("status") == "index-sync-pending":
+            return {"status": "recovery-blocked-index-lock",
+                    "pendingCount": len(candidates) - len(results) + 1,
+                    "lockPath": str(lock_path)}
     if len(results) == 1:
         return results[0]
     return {"status": "recovery-batch", "results": results}
 
 
+def register_prompt_locked(ctx: AuditContext, session: dict[str, Any], pending: dict[str, Any]) -> str:
+    turn_id = pending["physicalTurnId"]
+    record = dict(pending["record"])
+    prompt_sha = record["sha256"]
+    active = session.get("activeTurnId")
+    state = session.get("turns", {}).get(active, {})
+    gate = state.get("descriptionGate", {})
+    if (active and state.get("status") == "active" and not transaction_path(ctx, active).exists()
+            and gate.get("promptSha256") == prompt_sha):
+        if turn_id != active:
+            session.setdefault("descriptionContinuations", {})[turn_id] = active
+        gate.pop("promptSha256", None)
+        session["lastPromptReceivedNs"] = max(pending["receivedNs"], session.get("lastPromptReceivedNs", 0))
+        return active
+    if (state.get("status") == "active"
+            and session.get("descriptionContinuations", {}).get(turn_id) == active):
+        turn_id = active
+    turns = session.setdefault("turns", {})
+    if turns.get(turn_id, {}).get("status") in {"committed", "no-changes"}:
+        return turn_id
+    record["turnId"] = turn_id
+    request_text = record["requestText"]
+    previous = read_json_if_exists(prompt_record_path(ctx, turn_id), {})
+    if previous and turns.get(turn_id, {}).get("status") == "active":
+        updates = previous.setdefault("requestUpdates", [])
+        seen = {previous.get("sha256"), *(item.get("sha256") for item in updates)}
+        if prompt_sha not in seen:
+            remaining = 12_000 - sum(len(item.get("requestText", "")) for item in updates)
+            if len(updates) < 8 and remaining > 0:
+                record["requestText"] = request_text[:min(4000, remaining)]
+                if len(request_text) > len(record["requestText"]):
+                    record["requestCapture"] = "truncated-update"
+                updates.append(record)
+            else:
+                previous["requestUpdatesOmitted"] = int(previous.get("requestUpdatesOmitted", 0)) + 1
+        record = previous
+    atomic_write_json(prompt_record_path(ctx, turn_id), record)
+    turn = turns.setdefault(turn_id, {"status": "active", "startedAt": record["recordedAt"]})
+    if turn.get("auditRole") == "unregistered-writer":
+        turn.pop("auditRole")
+    if pending["receivedNs"] >= session.get("lastPromptReceivedNs", 0):
+        if active and active != turn_id and state.get("status") in {"active", "commit-deferred", "commit-failed"}:
+            queue = session.setdefault("pendingRecoveryTurnIds", [])
+            if active not in queue:
+                queue.append(active)
+        session["activeTurnId"] = turn_id
+        session["lastPromptReceivedNs"] = pending["receivedNs"]
+        session["status"] = "active"
+    return turn_id
+
+
+def recover_pending_prompt_locked(ctx: AuditContext, event: dict[str, Any], session: dict[str, Any]) -> str | None:
+    physical = str(event.get("turn_id") or "")
+    if not physical or event.get("agent_id") or physical in session.get("writerTurns", {}):
+        return None
+    logical = None
+    for path in sorted(turn_root(ctx, physical).glob("pending-prompt-*.json")):
+        pending = read_json_if_exists(path, {}, strict=True)
+        if (pending.get("sessionId") != ctx.session_id or pending.get("physicalTurnId") != physical
+                or not isinstance(pending.get("receivedNs"), int)):
+            raise AuditError(f"待恢复的用户请求身份无效：{path}")
+        logical = register_prompt_locked(ctx, session, pending)
+        save_session(ctx, session)
+        path.unlink()
+    return logical
+
+
 def record_prompt(ctx: AuditContext, event: dict[str, Any]) -> str:
-    explicit = str(event.get("turn_id") or "").strip()
-    turn_id = explicit or f"turn-{int(time.time() * 1000)}"
+    turn_id = str(event.get("turn_id") or "").strip() or f"turn-{time.time_ns()}"
+    prompt = str(event.get("prompt") or event.get("user_prompt") or "")
+    request_text = redact_summary(prompt, 12_001)
+    received = time.time_ns()
+    pending = {
+        "sessionId": ctx.session_id, "physicalTurnId": turn_id, "receivedNs": received,
+        "record": {
+            "turnId": turn_id, "summary": redact_summary(prompt), "requestText": request_text[:12_000],
+            "requestCapture": "truncated-at-12000" if len(request_text) > 12_000 else "redacted-whitespace-normalized",
+            "sha256": sha256_bytes(prompt.encode("utf-8", errors="surrogatepass")), "recordedAt": utc_now(),
+        },
+    }
+    path = turn_root(ctx, turn_id) / f"pending-prompt-{received}-{os.urandom(4).hex()}.json"
+    atomic_write_json(path, pending)
+    with project_lock(ctx.state_root, lock_name=".state.lock"):
+        session = load_session(ctx)
+        turn_id = recover_pending_prompt_locked(ctx, {"turn_id": turn_id}, session) or turn_id
+    # Register the real request before old Git transactions can consume the hook timeout.
     try:
         recovery = retry_previous_turn(ctx, turn_id)
     except ProjectLockTimeout as exc:
-        recovery = {
-            "status": "recovery-deferred-state-busy",
-            "error": str(exc),
-        }
+        recovery = {"status": "recovery-deferred-state-busy", "error": str(exc)}
     if recovery is not None:
         event["_codexP4DiffRecovery"] = recovery
-    with project_lock(
-        ctx.state_root, lock_name=".state.lock", wait_seconds=PROJECT_LOCK_WAIT_SECONDS
-    ):
-        session = load_session(ctx)
-        prompt = str(event.get("prompt") or event.get("user_prompt") or "")
-        request_text = redact_summary(prompt, 12_001)
-        record = {
-            "turnId": turn_id,
-            "summary": redact_summary(prompt),
-            "requestText": request_text[:12_000],
-            "requestCapture": "truncated-at-12000" if len(request_text) > 12_000 else "redacted-whitespace-normalized",
-            "sha256": sha256_bytes(prompt.encode("utf-8", errors="surrogatepass")),
-            "recordedAt": utc_now(),
-        }
-        atomic_write_json(prompt_record_path(ctx, turn_id), record)
-        session["activeTurnId"] = turn_id
-        turns = session.setdefault("turns", {})
-        turns.setdefault(turn_id, {"status": "active", "startedAt": utc_now()})
-        session["status"] = "active"
-        save_session(ctx, session)
     return turn_id
 
 
@@ -4179,6 +4377,7 @@ def prepare_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
             ctx.state_root, lock_name=".state.lock", wait_seconds=TOOL_LOCK_WAIT_SECONDS
         ):
             session = load_session(ctx)
+            recover_pending_prompt_locked(ctx, event, session)
             turn_id = route_writer_turn(ctx, event, session)
             if analysis.mutating and not paths:
                 write_uncertainty_markers(ctx, turn_id, (), global_scope=True)
@@ -4271,6 +4470,7 @@ def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
             ctx.state_root, lock_name=".state.lock", wait_seconds=PROJECT_LOCK_WAIT_SECONDS
         ):
             session = load_session(ctx)
+            recover_pending_prompt_locked(ctx, event, session)
             turn_id = route_writer_turn(ctx, event, session)
             if not paths:
                 record_coverage_warnings(ctx, session, turn_id, event, warnings)
@@ -4392,6 +4592,7 @@ def finish_committed_turn(
         already_recorded = (
             turn_state.get("status") == "committed" and turn_state.get("commit") == commit
         )
+        turn_state.pop("error", None)
         turn_state.update(
             {
                 "status": "committed",
@@ -4400,6 +4601,9 @@ def finish_committed_turn(
                 "fileCount": file_count,
                 "summary": summary_record["changeSummary"],
                 "summarySource": summary_record["changeSummarySource"],
+                "descriptionStatus": summary_record.get("descriptionStatus"),
+                "descriptionResultPath": summary_record.get("descriptionResultPath"),
+                "descriptionRepairExhausted": summary_record.get("descriptionRepairExhausted", False),
                 "requestSummary": request_summary,
                 "auditCoverage": audit_coverage,
                 "coverageWarnings": final_coverage_warnings,
@@ -4429,6 +4633,9 @@ def finish_committed_turn(
         "files": file_count,
         "summary": summary_record["changeSummary"],
         "summarySource": summary_record["changeSummarySource"],
+        "descriptionStatus": summary_record.get("descriptionStatus"),
+        "descriptionResultPath": summary_record.get("descriptionResultPath"),
+        "descriptionRepairExhausted": summary_record.get("descriptionRepairExhausted", False),
         "historyRoot": str(ctx.history_root),
         "auditCoverage": audit_coverage,
         "coverageWarnings": final_coverage_warnings,
@@ -4448,6 +4655,9 @@ def finish_already_committed_turn(ctx: AuditContext, turn_id: str) -> dict[str, 
             "status": "already-committed",
             "commit": turn_state.get("commit"),
             "branch": ctx.branch,
+            "descriptionStatus": turn_state.get("descriptionStatus"),
+            "descriptionResultPath": turn_state.get("descriptionResultPath"),
+            "descriptionRepairExhausted": turn_state.get("descriptionRepairExhausted", False),
             "auditCoverage": turn_state.get("auditCoverage") or "exact",
             "coverageWarnings": list(turn_state.get("coverageWarnings") or []),
         }
@@ -4505,6 +4715,7 @@ def seal_child_admission(
 ) -> tuple[dict[str, Any], str, bool]:
     with project_lock(ctx.state_root, lock_name=".state.lock"):
         session = load_session(ctx)
+        recover_pending_prompt_locked(ctx, event, session)
         turn_id = normalize_turn_id(ctx, event, session)
         turn_state = session.setdefault("turns", {}).setdefault(turn_id, {})
         # New tools cannot enter this turn after its after snapshot begins.
@@ -4748,10 +4959,14 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
 def finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
     try:
         return _finalize_turn(ctx, event)
+    except description.ReportRequired as exc:
+        return exc.result
+    except IndexLockBusy as exc:
+        if exc.pending is None:
+            raise
+        return exc.pending
     except ProjectLockTimeout as exc:
-        turn_id = str(event.get("_codexP4DiffAuditTurnId") or event.get("turn_id") or "").strip()
-        if not turn_id:
-            turn_id = str(load_session(ctx).get("activeTurnId") or "").strip()
+        turn_id = normalize_turn_id(ctx, event, load_session(ctx))
         if turn_id:
             try:
                 _, turn_id, waiting = seal_child_admission(ctx, event)
@@ -4796,7 +5011,7 @@ def finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
                 queue_turn_recovery(ctx, {}, turn_id, "history-lock-timeout-unlocked")
         raise
     except (AuditError, bridge.CodexP4DiffError, OSError) as exc:
-        turn_id = str(event.get("_codexP4DiffAuditTurnId") or event.get("turn_id") or "").strip()
+        turn_id = normalize_turn_id(ctx, event, load_session(ctx))
         if not turn_id:
             try:
                 with project_lock(
@@ -4889,7 +5104,7 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             "最终文件写入由主会话执行。并行直接写入后应检查完整 Git 审阅，"
             "交付前打开覆盖所有 writer 的 Git 审阅，并说明原生卡限制。"
             "新提交不再从聊天首句猜标题。收尾前按插件 references/commit-descriptions.md "
-            "读取最终差异并填写本回合专用变更报告；缺失或过期时只记录文件事实。"
+            "读取最终差异并填写本回合专用变更报告；正常 Stop 会要求补齐缺失或过期报告。"
         )
     if event_name == "UserPromptSubmit":
         turn_id = record_prompt(ctx, event)
@@ -4897,15 +5112,18 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
         suffix = ""
         if isinstance(recovery, dict):
             suffix = f"；上一回合恢复结果：{recovery.get('status')}"
+            if recovery.get("status") == "recovery-blocked-index-lock":
+                suffix = f"；{recovery['pendingCount']} 个历史回合待恢复，Git index 锁仍被占用，本次未重复重试"
         guide = Path(__file__).resolve().parent.parent / "references" / "commit-descriptions.md"
         command = (f'python -X utf8 -B "{Path(__file__).with_name("codex_p4_description.py")}" prepare '
                    f'--workspace "{ctx.project_root}" --session "{ctx.session_id}" --turn "{turn_id}"')
         return additional_context(event_name,
             f"本回合将在有文件变化时自动提交本地 Git：{turn_id}{suffix}。"
             f"最终写入和子任务结束后、最终回复前，阅读 {guide}，执行 {command}，"
-            "读取输出的差异上下文并填写 reportPath（不改已有 sessionId/turnId/diffDigest）。"
-            "标题写实际行为变化；原始需求另存；构建、自动测试、人工验证分别填写结果和证据。"
-            "随后若继续改文件，重新 prepare 并更新报告。不要把普通最终回复当提交描述。")
+            "读取输出的差异上下文并填写 reportPath（使用本次 context.template 的 sessionId/turnId/diffDigest，不能沿用旧 digest）。"
+            "标题用一句话写明本次改动的目标和行为变化，不能只列文件名或数量。原始需求另存，构建、自动测试、人工验证分别填写结果和证据。"
+            "随后若继续改文件，重新 prepare 并更新报告；最后用相同参数运行 check，确认 reportReady=true。"
+            "不要把普通最终回复当提交描述。")
     if event_name == "PreToolUse":
         count = prepare_tool(ctx, event)
         warnings = list(event.get("_codexP4DiffWarnings") or [])
@@ -4927,7 +5145,16 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             else None
         )
     if event_name == "Stop":
+        event["_requireDescription"] = True
         result = finalize_turn(ctx, event)
+        event["_codexP4DiffResultStatus"] = result["status"]
+        if result["status"] == "description-required":
+            return {"decision": "block", "reason": result["reason"],
+                    "systemMessage": "codex-p4-diff：功能报告尚未就绪，已要求补齐后收尾。"}
+        if result["status"] == "index-sync-pending":
+            return additional_context(event_name,
+                f"本地提交 {result['commit'][:12]} 和审计 note 已保存。Git 索引仍被占用，"
+                f"已排队重试同步，保留原暂存内容。锁路径 {result['lockPath']}")
         if result["status"] == "awaiting-child-tools":
             return additional_context(
                 event_name, "本回合仍有子任务写入尚未结束；已保留原始快照，待子任务结束后完成本地 Git 审计。"
@@ -4945,7 +5172,7 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             return additional_context(
                 event_name,
                 f"本回合已提交本地 Git {result['commit'][:12]} 到 {result['branch']}，"
-                f"共 {result['files']} 个文件；P4 未被修改{coverage_suffix}。"
+                f"共 {result['files']} 个文件；P4 未被修改{coverage_suffix}{description.feedback(result)}。"
             )
         if result["status"] == "already-committed":
             commit = str(result.get("commit") or "")
@@ -4958,7 +5185,7 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             return additional_context(
                 event_name,
                 f"本回合本地 Git 已提交{f'：{commit[:12]}' if commit else ''}；"
-                f"未重复创建 commit{coverage_suffix}。"
+                f"未重复创建 commit{coverage_suffix}{description.feedback(result)}。"
             )
         if result.get("auditCoverage") == "partial":
             return additional_context(
@@ -4974,44 +5201,76 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def write_hook_diagnostic(record: dict[str, Any]) -> None:
+    """Bounded, best-effort logging; never record prompts or tool payloads."""
+    try:
+        root = bridge.user_data_root() / "CodexP4Diff" / "Logs"
+        with project_lock(root, lock_name=".hooks-log.lock", wait_seconds=0.05):
+            path = root / "hooks.jsonl"
+            if path.exists() and path.stat().st_size >= 2 * 1024 * 1024:
+                older = root / "hooks.jsonl.1"
+                if older.exists():
+                    os.replace(older, root / "hooks.jsonl.2")
+                os.replace(path, older)
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"schemaVersion": 1, "timestamp": utc_now(), **record}, ensure_ascii=False) + "\n")
+    except (AuditError, OSError, ValueError, TypeError):
+        pass
+
+
 def hook_main() -> int:
     event_name = ""
+    event: dict[str, Any] = {}
+    started = time.monotonic()
+    diagnostic: dict[str, Any] = {"invocationId": os.urandom(16).hex(), "pid": os.getpid()}
+    status = "error"
     raw = sys.stdin.buffer.read()
     try:
         event = json.loads(raw.decode("utf-8")) if raw.strip() else {}
-        if isinstance(event, dict):
-            event_name = str(event.get("hook_event_name") or "")
+        if not isinstance(event, dict):
+            event = {}
+            raise AuditError("Hook input must be a JSON object")
+        event_name = str(event.get("hook_event_name") or "")
+        diagnostic.update({"event": event_name, "sessionId": str(event.get("session_id") or "")[:120],
+                           "turnId": str(event.get("turn_id") or "")[:120],
+                           "toolName": str(event.get("tool_name") or "")[:80]})
+        write_hook_diagnostic({**diagnostic, "phase": "start"})
         result = handle_event(event)
+        status = str(event.get("_codexP4DiffResultStatus") or "ok")
         if result is not None:
             print(json.dumps(result, ensure_ascii=False))
         return 0
     except HookSkip:
+        status = "skipped"
         return 0
     except OwnershipConflict as exc:
-        result = deny_pretool(str(exc)) if event_name == "PreToolUse" else additional_context(event_name, str(exc))
-        print(json.dumps(result, ensure_ascii=False))
-        return 0
-    except (AuditError, bridge.CodexP4DiffError, OSError, json.JSONDecodeError) as exc:
-        if event_name == "PostToolUse":
-            result = post_feedback(f"codex-p4-diff 审计警告：{exc}")
-        else:
-            result = additional_context(
-                event_name,
-                f"codex-p4-diff 审计警告（正常工具操作未被阻断）：{exc}"
-            )
+        status = "ownership-conflict"
+        reason = redact_summary(str(exc), 2000)
+        result = deny_pretool(reason) if event_name == "PreToolUse" else additional_context(event_name, reason)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except Exception as exc:
-        print(
-            json.dumps(
-                additional_context(
-                    event_name,
-                    f"codex-p4-diff 审计警告（正常工具操作未被阻断）：{exc}"
-                ),
-                ensure_ascii=False,
+        reason = redact_summary(str(exc), 2000)
+        diagnostic.update({"errorType": type(exc).__name__, "error": reason,
+                           "stack": [{"file": frame.filename, "line": frame.lineno, "function": frame.name}
+                                     for frame in traceback.extract_tb(exc.__traceback__)[-12:]]})
+        if event_name == "PostToolUse":
+            result = post_feedback(f"codex-p4-diff 审计警告：{reason}")
+        else:
+            result = additional_context(
+                event_name,
+                f"codex-p4-diff 审计警告（正常工具操作未被阻断）：{reason}"
             )
-        )
+        print(json.dumps(result, ensure_ascii=False))
         return 0
+    finally:
+        recovery = event.get("_codexP4DiffRecovery")
+        if isinstance(recovery, dict):
+            diagnostic["recoveryStatus"] = recovery.get("status")
+            diagnostic["pendingRecoveryCount"] = recovery.get("pendingCount")
+        write_hook_diagnostic({**diagnostic, "phase": "finish", "status": status,
+                               "durationMs": round((time.monotonic() - started) * 1000, 2),
+                               "warnings": list(event.get("_codexP4DiffWarnings") or [])[:32]})
 
 
 if __name__ == "__main__":

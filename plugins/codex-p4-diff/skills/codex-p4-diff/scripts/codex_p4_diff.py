@@ -975,6 +975,19 @@ def doctor_report(
                 else None,
             }
         )
+        state_root = storage_paths(context, project_root)["state"]
+        lock_path = project_root / ".git" / "index.lock"
+        lock_exists = lock_path.exists()
+        report["indexLock"] = {"path": str(lock_path), "exists": lock_exists,
+                               "ownerRecorded": (state_root / "index-lock-owner.json").is_file()}
+        report["pendingRecoveryCount"] = sum(1 for _ in (state_root / "recovery").glob("*.json"))
+        report["diagnosticLog"] = str(user_data_root() / "CodexP4Diff" / "Logs" / "hooks.jsonl")
+        report["checks"].extend([
+            {"name": "git-index-unlocked", "ok": not lock_exists,
+             "hint": "索引锁存在；确认持有者后再恢复，不能仅按文件年龄删除。" if lock_exists else None},
+            {"name": "recovery-queue-empty", "ok": report["pendingRecoveryCount"] == 0,
+             "hint": "存在未完成的历史事务；配置正常不代表归档已完成。" if report["pendingRecoveryCount"] else None},
+        ])
         report["ready"] = all(item["ok"] for item in report["checks"])
     except CodexP4DiffError as exc:
         report["error"] = str(exc)

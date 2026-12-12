@@ -103,12 +103,51 @@ class DescriptionTest(unittest.TestCase):
             with self.subTest(title=title):
                 self.assert_fallback(self.run_report(changes, self.report(changes, title)), "invalid")
 
+    def assert_goal_only(self, result):
+        self.assertEqual(result["descriptionStatus"], "uncertain")
+        self.assertEqual(result["changeSummarySource"], "structured-goal")
+        self.assertEqual(result["changeSummary"], "目标 · 修复子任务修改的归档范围")
+        self.assertIsNone(result["changeDescription"])
+
+    def test_goal_only_rejects_request_copies_and_does_not_survive_drift(self):
+        changes = [self.change()]
+        changes[0]["ownershipAttribution"] = "uncertain"
+        for reason in ("request-copy", "recovery-drifted"):
+            result = self.run_report(changes, self.report(changes))
+            if reason == "request-copy":
+                description.reject_request_copy(result, result["changeGoal"], changes, lambda _: "files")
+            else:
+                description.invalidate(result, reason, lambda _: "files")
+            self.assert_fallback(result, reason)
+            self.assertNotIn("changeGoal", result)
+
+    def test_file_list_is_not_a_goal(self):
+        changes = [self.change()]
+        for title in ("A.cpp", "修改 Source/A.cpp", "更新 2 个文件：A.cpp、B.cpp"):
+            self.assert_fallback(self.run_report(changes, self.report(changes, title)), "invalid")
+
     def test_uncertain_or_receipt_only_changes_do_not_claim_implementation(self):
         for key, value in (("ownershipAttribution", "uncertain"), ("historyState", "drifted-receipt-only")):
             with self.subTest(field=key):
                 changes = [self.change()]
                 changes[0][key] = value
-                self.assert_fallback(self.run_report(changes, self.report(changes)), "uncertain")
+                self.assert_goal_only(self.run_report(changes, self.report(changes)))
+
+    def test_archive_action_demotion_does_not_make_identical_content_stale(self):
+        changes = [self.change()]
+        report = self.report(changes)
+        changes[0].update(action="unknown", ownershipAttribution="uncertain",
+                          historyState="concurrent-uncertainty-receipt-only")
+        result = self.run_report(changes, report)
+        self.assert_goal_only(result)
+        self.assertEqual(result["reportValidation"], "accepted")
+        self.assertEqual(report["diffDigest"], result["descriptionDiffDigest"])
+
+    def test_uncertainty_does_not_skip_validation_of_a_missing_functional_report(self):
+        changes = [self.change()]
+        changes[0]["ownershipAttribution"] = "uncertain"
+        report = self.report(changes, "")
+        self.assert_fallback(self.run_report(changes, report), "invalid")
 
     def test_deeply_nested_json_falls_back_without_interrupting_archive(self):
         self.report_path.write_text("[" * 2000 + "0" + "]" * 2000, encoding="utf-8")

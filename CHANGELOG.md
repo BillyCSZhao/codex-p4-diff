@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 - 2026-12-12
+
+- Keep a validated goal in the subject when some paths can only be recorded as receipts. Mark the subject with `目标 ·` and withhold unverified implementation and test claims. Reject file-only report titles and preserve existing commits.
+- Check for a complete report before normal Stop. Allow up to two repair attempts within the original turn. Record the first request separately from follow-ups and save a final report under local State.
+- Persist lock ownership before atomically publishing Git's index lock. Verify the hard link and the owner's exit before recovery. Preserve unknown locks and staged work. Batch index operations and bound recovery between turns.
+- Keep local targets in mixed-workspace patches, correct PowerShell parsing, and remove the unsupported Stop context limit. Add rotating local hook diagnostics, queue checks in Doctor, and stronger credential redaction.
+
+After updating, review and trust the changed hooks and start a new task. The Git directory must support hard links for index synchronization.
+
 ## 0.6.0 - 2026-10-12
 
 - Replace conversational commit titles with a dedicated AI-written report bound to the final turn diff. Record why, actual behavior changes, relevant decisions, separate build/automated/manual verification, and known limitations. Keep the request separate; verification is explicitly executor-reported, not rerun by the plugin.

@@ -50,6 +50,36 @@ class IndexLockRecoveryTests(unittest.TestCase):
     def sync(self) -> list[str]:
         return audit.sync_main_index_safely(self.ctx, {"A.txt": self.blob}, {"A.txt": None})
 
+    def test_owner_is_durable_before_lock_is_exposed_and_git_can_win_race(self):
+        original = os.link
+        def race(path, destination):
+            if destination == self.lock:
+                owner = json.loads(self.owner_path.read_text(encoding="utf-8"))
+                self.assertEqual(owner["identity"], audit.index_lock_identity(path))
+                self.lock.write_bytes(b"external")
+            return original(path, destination)
+        with mock.patch.object(os, "link", race), self.assertRaises(audit.IndexLockBusy):
+            self.sync()
+        self.assertEqual(self.lock.read_bytes(), b"external")
+        self.assertFalse(self.owner_path.exists())
+        self.assertFalse(list(self.lock.parent.glob("codex-index-*.tmp")))
+
+    def test_index_replaced_while_building_is_not_overwritten(self):
+        def replace(*args):
+            self.lock.rename(self.lock.with_suffix(".saved"))
+            self.lock.write_bytes(b"external")
+        with mock.patch.object(audit, "sync_main_index", side_effect=replace):
+            with self.assertRaises(audit.IndexLockBusy):
+                self.sync()
+        self.assertEqual(self.lock.read_bytes(), b"external")
+
+    def test_literal_batch_handles_deletion_and_non_ascii_paths(self):
+        entries = {"A [1].txt": self.blob, "中文 文件.txt": self.blob, "delete.txt": self.blob}
+        self.assertEqual(audit.sync_main_index_safely(self.ctx, entries, {}), [])
+        self.assertEqual(audit.index_entries(self.ctx, entries), entries)
+        self.assertEqual(audit.sync_main_index_safely(self.ctx, {"delete.txt": None}, entries), [])
+        self.assertEqual(audit.index_entries(self.ctx, entries), {**entries, "delete.txt": None})
+
     def test_unknown_git_lock_is_never_reclaimed(self) -> None:
         self.lock.write_bytes(b"foreign-lock")
         with self.assertRaisesRegex(audit.AuditError, "index"):

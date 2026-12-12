@@ -20,4 +20,6 @@ The plugin does not configure a remote and installs a `pre-push` hook that rejec
 
 History and state are not automatically deleted when a task ends or the plugin is removed. Users are responsible for retention under their organization's policies.
 
+The local turn record can also include up to eight redacted follow-up requests and a final description result. Hook diagnostics rotate under `CodexP4Diff/Logs` in the local data directory. They contain event identifiers, timing, status, warning codes and redacted error details, which may include paths. The logger does not intentionally capture raw prompts, tool arguments or source lines. Check logs before sharing. Improved redaction applies to new records only. Rotate any credentials exposed in older records.
+
 For questions or security reports, open an issue at <https://github.com/BillyCSZhao/codex-p4-diff/issues>.

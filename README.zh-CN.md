@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[English](README.md) | 当前公开版本：[v0.6.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.6.0)
+[English](README.md) | 当前公开版本：[v0.7.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.7.0)
 
 Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不修改 Perforce：
 
@@ -11,6 +11,13 @@ Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不
 - P4 只允许只读查询，不创建、修改或提交 changelist。
 
 工程内生成的本地 Git 历史没有 remote，并安装 `pre-push` hook 阻止发布；这不限制本公开插件源码仓库的正常发布。真实工程相对路径可以直接在 Codex Review 和 GitHub Desktop 中审阅。
+
+## v0.7.0 更新
+
+- 提交标题优先说明改动目标。报告通过校验、但部分文件只能保留审计收据时，标题以 `[Codex] 目标 ·` 开头，正文单独说明归档限制，不采纳未经确认的验证结论。
+- 正常收尾最多请求两次报告补写。中断后可在后续回合恢复。原始需求、补充要求和最终报告分别保存。
+- 索引同步要求 Git 目录支持硬链接。Doctor 显示索引锁和待恢复数量，保留来源不明的锁和已有暂存内容。
+- 移除 Stop 钩子不支持的上下文限制。升级后请重新审阅并信任钩子，再新建任务。
 
 ## v0.6.0 更新
 
@@ -43,7 +50,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.6.0`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
+确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.7.0`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
 
 安装后重启 Codex，信任插件 Hooks，在 P4 工程目录中创建新任务。已经打开的旧任务不会热加载新版 Hook。
 
@@ -55,7 +62,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-如果 `plugin add` 提示已经安装，或者版本仍低于 `0.6.0`，只重装公开 marketplace 下的这个插件：
+如果 `plugin add` 提示已经安装，或者版本仍低于 `0.7.0`，只重装公开 marketplace 下的这个插件：
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -67,7 +74,7 @@ codex plugin list --json
 
 可直接发给其他 Codex 会话的更新提示词：
 
-> 请把公开插件 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版本（本次发布为 v0.6.0）。先确认当前安装版本、marketplace 来源和本机支持的命令，再仅刷新该 marketplace 并安装新版；仍停留旧版时，允许仅重装这个公开插件。保留其他 marketplace、本地开发副本、工程 .git、State 和全部历史；若来源固定在旧 tag，先识别这一情况再调整来源。完成后核对实际安装版本和来源，并在我的目标 P4 工程运行只读 Doctor，说明已验证项以及重启 Codex、信任新 Hooks、新建任务的生效步骤。不要声称旧任务已热更新或原生旧“上一轮”卡已修复。只有缺少工程路径或存在无法可靠判断的冲突时才询问。
+> 请把公开插件 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版本（本次发布为 v0.7.0）。先确认当前安装版本、marketplace 来源和本机支持的命令，再仅刷新该 marketplace 并安装新版；仍停留旧版时，允许仅重装这个公开插件。保留其他 marketplace、本地开发副本、工程 .git、State 和全部历史；若来源固定在旧 tag，先识别这一情况再调整来源。完成后核对实际安装版本和来源，并在我的目标 P4 工程运行只读 Doctor，说明已验证项以及重启 Codex、信任新 Hooks、新建任务的生效步骤。不要声称旧任务已热更新或原生旧“上一轮”卡已修复。只有缺少工程路径或存在无法可靠判断的冲突时才询问。
 
 ## 自动记录规则
 
@@ -81,7 +88,7 @@ shell 命令只有在 Hook 能静态解析真实文件目标时才参与同路�
 
 `PreToolUse` 只在短暂持有共享状态锁时发布路径所有权和轻量的写入前清单预留项，随后在“回合 + 文件”独立锁下读取文件内容，并短暂重新取得状态锁合并快照元数据。慢速或较大的快照不会再让无关会话因状态锁超时而漏掉认领。仅在 `PostToolUse` 才发现的路径或 before 快照失败会明确降级为 partial `after-only-receipt`，不会伪造新增、删除或文本补丁，也不会阻断工具。每个 uncertainty scope 最多保留两个 writer 摘要和一个常态 timeout `pending.json`；压缩时先原子取走 pending，再把匿名时间提升到压缩时刻，因此乱序 writer 和并发清理都不会隐藏证据。
 
-commit 标题格式为 `[Codex] <实际行为变化>`。最终写入和子任务结束后，执行任务的 AI 按 Hook 提供的 `prepare` 命令读取差异上下文，填写本回合专用报告。插件校验最终捕获的路径、动作和哈希。缺失、无效、过期、漏文件或归属不确定时，使用文件动作标题并写明降级原因；不从聊天猜标题，也不默认验证通过。哈希绑定只证明报告对应哪份已捕获差异，不能证明每句自然语言都正确；审计覆盖不完整仍显示 partial。
+commit 标题格式为 `[Codex] <实际行为变化>`。最终写入和子任务结束后，执行任务的 AI 按 Hook 提供的 `prepare` 命令读取差异上下文，填写本回合专用报告。插件校验最终捕获的路径、动作和哈希。报告有效但归属不确定时只保留标注为目标的标题。经适用的补写流程后，报告仍缺失、无效、过期或漏文件时，使用文件动作标题并写明降级原因。不从聊天猜标题，也不默认验证通过。哈希绑定只证明报告对应哪份已捕获差异，不能证明每句自然语言都正确；审计覆盖不完整仍显示 partial。
 
 新 commit 正文包含原因、实际变更及对应文件、必要的取舍与限制、分类验证、脱敏 `Request`、报告状态与来源、差异摘要及 session/turn ID。例如标题写“修复句柄选择优先级”，验证另写“构建通过；人工交互未执行”。完整 note 保留精确文件哈希、大小、P4 只读元数据、补丁、writer 身份、`changeDescription`、`descriptionStatus` 和 `descriptionDiffDigest`。
 
@@ -142,7 +149,7 @@ $Runner = Join-Path $SkillRoot 'scripts\run_codex_p4_diff.ps1'
 - 0.5.4 会把所有权状态迁移到 schema 8，只保留所属活跃回合写入前清单中的真实路径，并用可续期短租约和 epoch-scoped token 防止 registry 重建后的旧 token 复用；不再保留随历史路径增长的 generation 计数表。
 - 0.5.5 会复用并验证已有 owned marker 的 P4 client/server，并让首次多 client 歧义显示为可见告警；既有 P4 changelist 和历史 commit 不会被改写。
 - 回合结束没有 commit：确认该回合确实改了文件，并确认升级后已经重启 Codex、信任 Hooks、新建任务。
-- 新 commit 标题仍是聊天文案：确认版本为 `0.6.0` 或更新版本，重启 Codex、重新信任 Hooks 并新建任务；旧 commit 保持原样。新标题只列文件名时，检查 `Description-Status` 和专用报告，不应再从聊天首句提取。
+- 新 commit 标题仍是聊天文案：确认版本为 `0.7.0` 或更新版本，重启 Codex、重新信任 Hooks 并新建任务；旧 commit 保持原样。新标题只列文件名时，检查 `Description-Status` 和专用报告，不应再从聊天首句提取。
 - `Unstaged` 为空：切换到最新 Git commit/branch 审阅；原生“上一轮”卡不是完整归档的保证。
 - 首次发现多个可映射 client：在预期工程根用 `--port` 和 `--client` 显式运行 Doctor，修正 P4 环境或 P4V workspace 选择后再新建任务。Hook 告警按 fail-open 处理，不阻断正常工具操作；歧义未解决时不会建立该任务的历史记录。
 - 已有 owned marker 无法验证：修复 marker 所绑定 client/server 的 P4 登录或映射，不要删除 marker，也不要把既有 history 改绑到另一 client。

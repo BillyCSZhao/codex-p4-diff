@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[简体中文](README.zh-CN.md) | Current release: [v0.6.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.6.0)
+[简体中文](README.zh-CN.md) | Current release: [v0.7.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.7.0)
 
 Codex P4 Diff records Codex changes as local Git history without modifying Perforce:
 
@@ -12,7 +12,14 @@ Codex P4 Diff records Codex changes as local Git history without modifying Perfo
 
 The generated project history has no remote and a `pre-push` hook blocks publication. This restriction applies to recorded project history, not this public plugin-source repository. Real project-relative paths make the commits visible in Codex Review and GitHub Desktop.
 
-## What's new in v0.6.0
+## What's new in v0.7.0
+
+- A validated report can name the goal even if Git only stores an audit receipt. The subject prefix `[Codex] 目标 ·` marks intent. The body explains what could be archived and omits unsupported verification claims.
+- Normal completion requests up to two report corrections. Interrupted turns can recover without a running model. The original request, follow-ups and final report stay distinct.
+- Index synchronization uses a hard link in the Git directory. Doctor shows outstanding recovery work and lock status. Unknown locks and staged changes are preserved.
+- The Stop hook no longer requests an unsupported context limit. After updating, review and trust the changed hooks and start a new task.
+
+## v0.6.0
 
 - **Useful commit descriptions:** the executing AI reads the final diff and provides a dedicated report. The plugin checks the turn, complete captured file set, before/after hashes, and attribution before saving it. Missing or stale reports fall back to explicit file facts; ordinary final replies are no longer used as titles.
 - **Separate intent, implementation, and evidence:** retain the redacted current request, explain actual changes, and report build, automated, and manual checks independently. Verification is executor-reported; the plugin does not rerun tests or call another model. Existing commits and frozen legacy descriptions are unchanged.
@@ -43,7 +50,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.6.0`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
+Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.7.0`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
 
 Restart Codex, approve the plugin Hooks, open the P4 project, and create a new task. Existing tasks do not hot-load new Hook definitions.
 
@@ -59,7 +66,7 @@ Separate bounded OS-level locks have narrow responsibilities: `.repo-setup.lock`
 
 `PreToolUse` publishes the ownership claim and a lightweight before-manifest reservation while holding only the short shared-state lock. It then reads file content under a per-turn, per-path lock and briefly reacquires shared state to merge the snapshot metadata. Slow or large snapshots therefore do not make unrelated sessions fall through the state-lock timeout. A path discovered only by `PostToolUse`, or a failed before snapshot, becomes an explicit partial `after-only-receipt`; it never fabricates an add/delete patch or blocks the tool. Each uncertainty scope retains at most two writer summaries plus one normal timeout `pending.json`; compaction atomically ingests that file and promotes its anonymous timestamp to compaction time, preserving evidence across out-of-order writers and concurrent cleanup.
 
-The commit subject is `[Codex] <actual behavior change>`. After the final writes and child tasks finish, the executing AI follows the Hook-provided `prepare` command, reads the final diff context, and fills the turn's dedicated report. The plugin binds the report to the final captured paths, actions, and hashes. Missing, invalid, stale, incomplete, or uncertain reports produce a file-action title and an explicit explanation of the fallback; the plugin never substitutes conversation prose or assumes verification passed. A hash match establishes association with the captured diff, not the truth of every natural-language claim. Partial audit coverage remains visible.
+The commit subject is `[Codex] <actual behavior change>`. After the final writes and child tasks finish, the executing AI follows the Hook-provided `prepare` command, reads the final diff context, and fills the turn's dedicated report. The plugin binds the report to the final captured paths, actions, and hashes. A valid report with uncertain attribution supplies only a labeled goal. Missing, invalid, stale or incomplete reports fall back to file facts after any applicable repair attempts. The plugin never substitutes conversation prose or assumes verification passed. A hash match establishes association with the captured diff, not the truth of every natural-language claim. Partial audit coverage remains visible.
 
 Files up to 8 MiB are eligible for commit content. Larger files retain hashes, sizes, and P4 metadata in the Git note without adding the full blob. Set `CODEX_P4_DIFF_MAX_BLOB_BYTES` to change the threshold.
 
@@ -117,7 +124,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that the installed version is `0.6.0`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
+Confirm that the installed version is `0.7.0`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -129,7 +136,7 @@ Restart Codex, approve the updated Hooks, and create a new task. Do not remove a
 
 Copyable update request for another Codex task:
 
-> Update the public plugin codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to its latest published version (this release is v0.6.0). First inspect the installed version, marketplace source, and supported CLI commands. Refresh only that marketplace and install the new package. If needed, reinstall only this public plugin; preserve other marketplaces, local development copies, project .git directories, State, and existing history. If the source is pinned to an older tag, identify that before changing the source. Verify the installed version and source, and run the plugin's read-only Doctor in my intended P4 project. Report what was verified and tell me to restart Codex, trust updated Hooks, and create a new task. Do not claim existing tasks hot-reloaded or old Last turn cards were repaired. Ask only for a missing project path or a decision that cannot be safely inferred.
+> Update the public plugin codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to its latest published version (this release is v0.7.0). First inspect the installed version, marketplace source, and supported CLI commands. Refresh only that marketplace and install the new package. If needed, reinstall only this public plugin; preserve other marketplaces, local development copies, project .git directories, State, and existing history. If the source is pinned to an older tag, identify that before changing the source. Verify the installed version and source, and run the plugin's read-only Doctor in my intended P4 project. Report what was verified and tell me to restart Codex, trust updated Hooks, and create a new task. Do not claim existing tasks hot-reloaded or old Last turn cards were repaired. Ask only for a missing project path or a decision that cannot be safely inferred.
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins

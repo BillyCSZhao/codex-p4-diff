@@ -1,6 +1,6 @@
 {
   "name": "codex-p4-diff",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "为 Perforce 工程记录 Codex 本地 Git 历史，汇总主任务与子任务改动，生成基于最终差异的变更说明；插件自身仅查询 P4。",
   "author": {
     "name": "BillyCSZhao",

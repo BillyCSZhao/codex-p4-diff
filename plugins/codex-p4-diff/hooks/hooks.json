@@ -94,8 +94,7 @@
             "command": "python3 \"${PLUGIN_ROOT}/hooks/codex_p4_session.py\"",
             "commandWindows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& (Join-Path $env:PLUGIN_ROOT 'hooks\\run_codex_p4_session.ps1')\"",
             "timeout": 180,
-            "statusMessage": "Committing the local turn history",
-            "additionalContextLimit": 500
+            "statusMessage": "Checking the report and committing local history"
           }
         ]
       }
@@ -107,7 +106,7 @@
             "type": "command",
             "command": "python3 \"${PLUGIN_ROOT}/hooks/codex_p4_session.py\"",
             "commandWindows": "powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"& (Join-Path $env:PLUGIN_ROOT 'hooks\\run_codex_p4_session.ps1')\"",
-            "timeout": 180,
+            "timeout": 3,
             "statusMessage": "Closing local session history"
           }
         ]
