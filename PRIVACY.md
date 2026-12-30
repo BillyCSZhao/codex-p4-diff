@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Effective date: 2026-10-12
+Effective date: 2026-12-30
 
 Codex P4 Diff runs locally. It does not operate a hosted service, collect analytics, transmit telemetry, or send repository contents to BillyCSZhao.
 
@@ -8,7 +8,7 @@ The plugin invokes locally installed `p4` and `git` programs. Perforce is restri
 
 Installing or updating downloads plugin source from GitHub through Codex's marketplace mechanism; GitHub's privacy terms apply.
 
-Local Git history is stored in `.git` at the P4 project root. Commits may contain source file content up to the configured size threshold. Commit messages and `refs/notes/codex-p4-diff` may contain local project paths, redacted change reports, reasons, decisions, executor-reported verification evidence, known limitations, writer identities, redacted prompt summaries, and the redacted current request (whitespace normalized, limited to 12,000 characters with truncation marked). They also include prompt and assistant-message SHA-256 values, report status and diff digest, text patches, file actions, before/after hashes and sizes, audit-coverage and recovery warnings, Perforce connection identifiers, depot paths, and revision metadata. The full assistant response and unrelated chat history are not copied into the Git note. Existing token/password/secret and Bearer redaction rules apply to report prose and requests; redaction is not a guarantee that all sensitive information will be recognized.
+Local Git history is stored in `.git` at the P4 project root by default. For externally stored histories, a per-user JSON file under `~/.codex-p4-diff/locations/` records the project and history paths. The external directory holds `.git` and the working tree remains in the P4 project. Commits may contain source file content up to the configured size threshold. Commit messages and `refs/notes/codex-p4-diff` may contain local project paths, redacted change reports, reasons, decisions, executor-reported verification evidence, known limitations, writer identities, redacted prompt summaries, and the redacted current request (whitespace normalized, limited to 12,000 characters with truncation marked). They also include prompt and assistant-message SHA-256 values, report status and diff digest, text patches, file actions, before/after hashes and sizes, audit-coverage and recovery warnings, Perforce connection identifiers, depot paths, and revision metadata. The full assistant response and unrelated chat history are not copied into the Git note. Existing token/password/secret and Bearer redaction rules apply to report prose and requests; redaction is not a guarantee that all sensitive information will be recognized.
 
 Description templates, bounded diff context, and executor-written reports remain in the local turn State directory. The executing Codex task produces the report using its existing context; the plugin does not make a separate model API call and does not independently rerun the reported checks. Review refs may retain before/after snapshots for recorded writers in the same local Git repository without changing the working tree or main index.
 

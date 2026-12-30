@@ -1,6 +1,6 @@
 {
   "name": "codex-p4-diff",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "为 Perforce 工程记录 Codex 本地 Git 历史，汇总主任务与子任务改动，生成基于最终差异的变更说明；插件自身仅查询 P4。",
   "author": {
     "name": "BillyCSZhao",
@@ -24,7 +24,7 @@
   "interface": {
     "displayName": "Codex P4 Diff",
     "shortDescription": "本地回合历史、子任务归档与实际变更说明。",
-    "longDescription": "在 P4 工程根的固定 codex/local-history 分支中，每个有文件变化的用户回合自动生成本地 commit，汇总关联子任务并保留实际 writer。执行任务的 AI 阅读最终差异后提供专用变更报告；插件校验文件集合和哈希，分别保存原始需求、实际实现、分类验证和限制，证据不足时明确降级。完整文件证据留在 Git notes，可通过 Git 审阅追溯；不能回填 Codex 原生上一轮卡。旧历史不重写，插件自身只调用只读 P4 命令，工程历史不配置 remote 且阻止 push。",
+    "longDescription": "在固定的 codex/local-history 分支上，每个有文件变化的用户回合自动生成本地 commit，汇总关联子任务并保留实际 writer。默认在 P4 工程根保存历史，也能识别已迁移的外置仓库。执行任务的 AI 阅读最终差异后提供专用变更报告。插件校验文件集合和哈希，分别保存原始需求、实际实现、分类验证和限制。完整文件证据留在 Git notes。插件不回填 Codex 原生上一轮卡，不改写旧历史，只调用只读 P4 命令。工程历史不配置 remote 且阻止 push。",
     "developerName": "BillyCSZhao",
     "category": "Productivity",
     "capabilities": [

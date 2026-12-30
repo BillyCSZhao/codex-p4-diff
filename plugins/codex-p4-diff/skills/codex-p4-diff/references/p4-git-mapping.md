@@ -2,6 +2,10 @@
 
 ## 存储拓扑
 
+已迁移项目在用户主目录的 `.codex-p4-diff/locations/` 下有单独的 JSON 配置。文件名由 `history_location_file(project_root)` 计算，配置保存 `generatedBy`、`projectRoot` 和 `historyRoot`。下图的 `.git` 整体位于 `historyRoot`，本地 `core.worktree` 指向原 P4 工程。工程中不放置 Git 指针，原有 State、分支和所有权标记保持不变。路径冲突、仓库缺失或身份不符时，先恢复外部目录并验证配置，避免在工程内运行 `git init`。
+
+未迁移项目保持以下布局。
+
 ~~~text
 <P4 ProjectRoot>/
 └─ .git/
@@ -86,7 +90,7 @@ Git 收尾期间不长期占用 `.state.lock`。写入 committed/no-change/faile
 
 ## 查看历史
 
-在 Codex Review 使用 Git `Commit` / `Branch` 范围查看插件历史。原生 `Last turn` 是宿主单独生成的工具差异，Hook 不能改写它，也不能用它证明并行子任务已经完整收录。在 GitHub Desktop 添加项目根，保持 `codex/local-history`，从 History 选择 commit。标题表示实际完成的改动；原始请求查看正文 `Request`。完整收据运行：
+在 Codex Review 使用 Git `Commit` / `Branch` 范围查看插件历史。原生 `Last turn` 是宿主单独生成的工具差异，Hook 不能改写它，也不能用它证明并行子任务已经完整收录。默认布局下，在 GitHub Desktop 添加项目根，保持 `codex/local-history`，从 History 选择 commit。外置模式下，在 `historyRoot` 目录运行 `git log --oneline` 和下方的收据命令。工程目录没有 `.git`，部分界面可能无法自动定位仓库。标题表示实际完成的改动；原始请求查看正文 `Request`。完整收据运行：
 
 ~~~powershell
 git notes --ref=codex-p4-diff show <commit>

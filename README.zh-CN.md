@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[English](README.md) | 当前公开版本：[v0.7.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.7.0)
+[English](README.md) | 当前公开版本：[v0.8.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.8.0)
 
 Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不修改 Perforce：
 
@@ -10,7 +10,13 @@ Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不
 - `refs/notes/codex-p4-diff` 保存完整审计收据和可获取的精确文本补丁；
 - P4 只允许只读查询，不创建、修改或提交 changelist。
 
-工程内生成的本地 Git 历史没有 remote，并安装 `pre-push` hook 阻止发布；这不限制本公开插件源码仓库的正常发布。真实工程相对路径可以直接在 Codex Review 和 GitHub Desktop 中审阅。
+工程历史只保存在本地，不配置 remote，并通过 `pre-push` 阻止发布。公开仓库仅分发插件源码。
+
+## v0.8.0 更新
+
+- 支持已通过 `~/.codex-p4-diff/locations/` 登记的外置历史仓库。默认仍在工程根保存历史，升级不会自动搬迁仓库。
+- Doctor 会显示 `externalHistory`、实际仓库目录和索引锁位置。外置仓库缺失、工程出现冲突的 `.git` 或工作树不匹配时，该工程暂停记录。请先恢复原仓库或修正路径。
+- 更新后重启 Codex，重新审阅并信任 Hooks，再新建任务。Doctor 检查仓库状态，Hooks 信任状态需要在 Codex 中单独核对。
 
 ## v0.7.0 更新
 
@@ -50,7 +56,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.7.0`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
+确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.8.0`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
 
 安装后重启 Codex，信任插件 Hooks，在 P4 工程目录中创建新任务。已经打开的旧任务不会热加载新版 Hook。
 
@@ -62,7 +68,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-如果 `plugin add` 提示已经安装，或者版本仍低于 `0.7.0`，只重装公开 marketplace 下的这个插件：
+如果 `plugin add` 提示已经安装，或者版本仍低于 `0.8.0`，只重装公开 marketplace 下的这个插件：
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -74,7 +80,7 @@ codex plugin list --json
 
 可直接发给其他 Codex 会话的更新提示词：
 
-> 请把公开插件 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版本（本次发布为 v0.7.0）。先确认当前安装版本、marketplace 来源和本机支持的命令，再仅刷新该 marketplace 并安装新版；仍停留旧版时，允许仅重装这个公开插件。保留其他 marketplace、本地开发副本、工程 .git、State 和全部历史；若来源固定在旧 tag，先识别这一情况再调整来源。完成后核对实际安装版本和来源，并在我的目标 P4 工程运行只读 Doctor，说明已验证项以及重启 Codex、信任新 Hooks、新建任务的生效步骤。不要声称旧任务已热更新或原生旧“上一轮”卡已修复。只有缺少工程路径或存在无法可靠判断的冲突时才询问。
+> 请将 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版（v0.8.0 或更高）。先核对安装来源和版本，仅刷新该市场，必要时仅重装这个公开插件。保留个人开发版、其他插件、所有本地 Git 历史、State 和外置路径配置，避免双份 Hooks 同时启用。核对更新后的实际版本。对已有 P4 工程用 initialize=False 运行 Doctor，报告历史路径和 Hooks 信任状态。提醒我重启 Codex、审阅并信任 Hooks，再新建任务。
 
 ## 自动记录规则
 
@@ -98,7 +104,14 @@ commit 标题格式为 `[Codex] <实际行为变化>`。最终写入和子任务
 
 ## 查看提交记录
 
-在 GitHub Desktop 中选择 **File > Add Local Repository**，添加 P4 工程根，保持在 `codex/local-history` 分支，然后从 **History** 查看各回合 commit。不要点击 Publish。
+默认布局下，在 GitHub Desktop 选择 **File > Add Local Repository**，添加 P4 工程根，保持在 `codex/local-history` 分支，从 **History** 查看各回合 commit。不要点击 Publish。
+
+如果 Doctor 显示 `externalHistory=true`，工程目录仍是工作树，Git 元数据保存在 `historyRoot/.git`。此时 GitHub Desktop 可能找不到原工程条目。请将下列命令的 `<historyRoot>` 替换为 Doctor 返回的实际目录，直接查看提交和审计收据。不要在工程里重新初始化 Git。
+
+```powershell
+git -C "<historyRoot>" log -20 --oneline
+git -C "<historyRoot>" notes --ref=codex-p4-diff show HEAD
+```
 
 在 Codex 中使用 Git commit/branch 审阅，或通过 GitHub Desktop History 查看完整归档。Stop hook 已记录的修改不会继续出现在 `Unstaged` 中。Codex 原生 `Last turn` /“上一轮”卡由宿主单独维护，可能遗漏子任务直接写入，插件提交不能回填它。默认让子任务分析、提供补丁，由主任务最终写入；子任务直接写入时，交付前通过 Git 核对全部 writer。
 
@@ -124,12 +137,12 @@ $Runner = Join-Path $SkillRoot 'scripts\run_codex_p4_diff.ps1'
   --doctor
 ```
 
-应重点确认：
+Doctor 对 P4 只读，首次运行可能在本地初始化 Git。仅检查已有仓库时，可在插件脚本目录导入 `codex_p4_diff` 并调用 `doctor_report(project_path, initialize=False)`，参数 `project_path` 为工程的 `pathlib.Path` 对象。重点核对以下结果。
 
 - `ready=true`
 - `p4Mode=read-only`
 - `p4Writes=false`
-- `historyRoot` 等于 owned P4 工程根；从子目录运行时可以是其父目录
+- 默认 `historyRoot` 等于解析后的 `projectRoot`。`externalHistory=true` 时，`historyRoot` 指向外置仓库
 - `branch=codex/local-history`
 - 工程 Git 没有 remote
 
@@ -137,7 +150,7 @@ $Runner = Join-Path $SkillRoot 'scripts\run_codex_p4_diff.ps1'
 
 插件只允许调用 `p4 info`、`where`、`fstat`、`diff`、`opened` 和 `print`。P4 checkout、changelist 归属、shelve 和 submit 继续由用户、P4V、Unreal Source Control 或项目工具负责。
 
-工程 `.git` 直接使用真实 P4 工作树。不要对它执行 Git checkout、switch、discard、restore、reset、clean、merge 或 rebase，这些操作可能改写工程文件。文件恢复继续使用正常 P4 流程。
+两种布局都直接使用真实 P4 工作树。不要对它执行 Git checkout、switch、discard、restore、reset、clean、merge 或 rebase，这些操作可能改写工程文件。文件恢复继续使用正常 P4 流程。
 
 不要给该 Git 仓库添加 remote，也不要绕过 `pre-push` hook。commit 和 notes 可能包含项目源码及本地元数据，只应用于本地审阅。
 

@@ -1,16 +1,22 @@
 # Codex P4 Diff
 
-[简体中文](README.zh-CN.md) | Current release: [v0.7.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.7.0)
+[简体中文](README.zh-CN.md) | Current release: [v0.8.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.8.0)
 
 Codex P4 Diff records Codex changes as local Git history without modifying Perforce:
 
-- the P4 project root becomes one local Git repository on `codex/local-history`;
+- each P4 project uses the local branch `codex/local-history`, with Git metadata at the project root by default
 - every changed user turn from every Codex session becomes one automatic local commit;
 - commit titles describe actual behavior changes; the body separates reasons, implementation, verification, limitations, and the redacted request;
 - immutable audit details are stored in `refs/notes/codex-p4-diff`;
 - Perforce is restricted to read-only queries.
 
-The generated project history has no remote and a `pre-push` hook blocks publication. This restriction applies to recorded project history, not this public plugin-source repository. Real project-relative paths make the commits visible in Codex Review and GitHub Desktop.
+Recorded project history stays local. It has no remote and a `pre-push` hook blocks publication. This public repository distributes only the plugin source.
+
+## What's new in v0.8.0
+
+- The plugin recognizes existing external histories registered in `~/.codex-p4-diff/locations/`. Upgrading leaves the default project layout and existing files in place.
+- Doctor reports `externalHistory`, the actual repository directory and its index lock. A missing external repository, a conflicting project `.git` or a mismatched working tree stops recording for that project. Restore the existing repository or correct the mapping before retrying.
+- Review the updated hooks in Codex, restart Codex and open a new task. Doctor checks the repository independently of hook trust.
 
 ## What's new in v0.7.0
 
@@ -50,7 +56,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.7.0`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
+Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.8.0`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
 
 Restart Codex, approve the plugin Hooks, open the P4 project, and create a new task. Existing tasks do not hot-load new Hook definitions.
 
@@ -90,7 +96,14 @@ Incomplete shell coverage and ordinary audit errors are reported as warnings and
 
 Use Codex's Git commit/branch review or GitHub Desktop History to inspect the full recorded change. `Unstaged` shows only changes not yet captured by the Stop hook. The native Last turn card is maintained by Codex separately and may omit direct child-task writes; plugin commits cannot backfill it. Prefer child tasks for analysis and patches, with the main task applying the final writes. If children write directly, review all writers through Git before delivery.
 
-In GitHub Desktop, choose **File > Add Local Repository** and select the P4 project root. Stay on `codex/local-history` and use **History** to inspect commits. Do not publish the repository.
+For the default layout, choose **File > Add Local Repository** in GitHub Desktop, select the P4 project root and open **History** on `codex/local-history`. Do not publish the repository.
+
+If Doctor reports `externalHistory=true`, the working tree stays at `projectRoot` and the Git directory is at `historyRoot/.git`. Project-based Git views may be unavailable. Run the following commands with Doctor's `historyRoot` value to inspect commits and notes. Avoid creating a second repository in the project.
+
+```powershell
+git -C "<historyRoot>" log -20 --oneline
+git -C "<historyRoot>" notes --ref=codex-p4-diff show HEAD
+```
 
 This Git repository uses the real P4 working tree. GitHub Desktop or Git commands such as checkout, switch, discard, restore, reset, clean, merge, and rebase can modify project files. Use the repository for history/review only; manage project-file restoration through the normal P4 workflow.
 
@@ -110,7 +123,7 @@ $Runner = Join-Path $SkillRoot 'scripts\run_codex_p4_diff.ps1'
   --doctor
 ```
 
-Check `ready`, `p4Mode`, `p4Writes`, `historyRoot`, `branch`, and `legacyGitPointer`. `historyRoot` must equal the owned P4 project root and `branch` must be `codex/local-history`; when the command starts in a nested directory, `historyRoot` may therefore be a parent directory.
+Check `ready`, `p4Mode`, `p4Writes`, `historyRoot`, `externalHistory`, `branch` and `legacyGitPointer`. The branch should be `codex/local-history`. By default `historyRoot` equals the resolved `projectRoot`. Doctor only reads P4, but may initialize local Git on first setup. To inspect an existing repository without initialization, use `codex_p4_diff.doctor_report(project_path, initialize=False)` with a `pathlib.Path` from the plugin scripts directory.
 
 Version 0.3 could create a P4 pending changelist and attach a plugin-owned `.git` pointer. Version 0.4 moved history outside the project. Version 0.5 performs no P4 migration and leaves old external history untouched; it only removes a legacy `.git` file when it points into known plugin-owned local-data directories. Version 0.5.3 dropped non-path ownership records produced by older shell parsing. Version 0.5.4 migrates ownership to schema 8, retaining only active before-manifest paths and replacing historical counters with bounded epoch-scoped claim tokens. Version 0.5.5 reuses the validated P4 identity from an existing owned marker and makes first-time client ambiguity visible. Existing P4 changelists remain entirely user-managed.
 
@@ -124,7 +137,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that the installed version is `0.7.0`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
+Confirm that the installed version is `0.8.0`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -136,7 +149,7 @@ Restart Codex, approve the updated Hooks, and create a new task. Do not remove a
 
 Copyable update request for another Codex task:
 
-> Update the public plugin codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to its latest published version (this release is v0.7.0). First inspect the installed version, marketplace source, and supported CLI commands. Refresh only that marketplace and install the new package. If needed, reinstall only this public plugin; preserve other marketplaces, local development copies, project .git directories, State, and existing history. If the source is pinned to an older tag, identify that before changing the source. Verify the installed version and source, and run the plugin's read-only Doctor in my intended P4 project. Report what was verified and tell me to restart Codex, trust updated Hooks, and create a new task. Do not claim existing tasks hot-reloaded or old Last turn cards were repaired. Ask only for a missing project path or a decision that cannot be safely inferred.
+> Update codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to the latest release (v0.8.0 or newer). Verify the source and installed version first. Refresh only this marketplace and reinstall only this public plugin if necessary. Preserve personal copies, other plugins, local Git history, State and external mappings. Avoid enabling duplicate hooks. Verify the installed version and use Doctor with initialize=False for my existing P4 history. Report the history path and hook trust status. Remind me to restart Codex, review and trust the hooks and start a new task.
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins

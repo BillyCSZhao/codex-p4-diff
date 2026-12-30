@@ -1,11 +1,11 @@
 ---
 name: codex-p4-diff
-description: 在 P4 工程根的固定本地 Git 分支中记录所有 Codex 会话，并在每个有文件变化的用户回合结束时自动创建一个本地 Git commit；记录实际改动摘要、原始需求、会话、回合、文件动作、前后哈希和文本补丁。本插件自身仅执行 P4 只读查询，不限制插件之外经用户授权的 P4 操作。适用于在 Codex Review 或 GitHub Desktop 追溯不同 Codex 会话和回合的修改、诊断自动提交或路径锁、迁移旧版 P4 CL/外置历史模式，或核对插件是否完全不写入 P4。
+description: 在 P4 工程对应的固定本地 Git 分支中记录所有 Codex 会话，并在每个有文件变化的用户回合结束时自动创建一个本地 Git commit；记录实际改动摘要、原始需求、会话、回合、文件动作、前后哈希和文本补丁。本插件自身仅执行 P4 只读查询，不限制插件之外经用户授权的 P4 操作。适用于在 Codex Review 或 GitHub Desktop 追溯不同 Codex 会话和回合的修改、诊断自动提交或路径锁、迁移旧版 P4 CL/外置历史模式，或核对插件是否完全不写入 P4。
 ---
 
 # Codex P4 Diff
 
-把 Codex 修改历史保存到 P4 工程根的本地 Git 仓库：
+把 Codex 修改历史保存到本地 Git 仓库。默认使用 P4 工程根，已迁移的工程使用独立的历史目录。
 
 - 所有 `session_id` 共用固定 `codex/local-history` 分支；不按会话切换分支。
 - 一个有文件变化的用户回合对应一个自动本地 commit；关联子任务的写入并入该回合，保留实际 writer 身份；无变化时不创建空 commit。
@@ -27,7 +27,7 @@ description: 在 P4 工程根的固定本地 Git 分支中记录所有 Codex 会
 
 ## 自动生命周期
 
-1. `SessionStart` 从当前目录向上寻找最近的 owned marker。已有 `.git/codex-p4-diff/project.json` 时复用并通过只读查询验证其项目根、P4 client 和 server；nested cwd 继续使用父级 history/State，外来仓库或未知 `.git` 指针是不可穿透边界，已知插件旧指针则把所在目录确定为工程根。没有 marker 时才使用环境/P4V 发现并初始化。首次多 client 歧义或 owned identity 无法验证时显示 fail-open 审计告警，不建立错误账本，也不阻断正常工具操作。随后在 `.repo-setup.lock` 下安全迁移、初始化或验证插件拥有的 `.git`，检查固定分支、无 remote 和 push 阻断，并建立会话账本。
+1. `SessionStart` 从当前目录向上寻找最近的 owned marker。按各级工程的外置路径配置解析历史目录，默认使用工程根。已有 `<historyRoot>/.git/codex-p4-diff/project.json` 时复用并通过只读查询验证其项目根、P4 client 和 server；nested cwd 继续使用父级 history/State，外来仓库或未知 `.git` 指针是不可穿透边界，已知插件旧指针则把所在目录确定为工程根。没有 marker 时才使用环境/P4V 发现并初始化。首次多 client 歧义或 owned identity 无法验证时显示 fail-open 审计告警，不建立错误账本，也不阻断正常工具操作。随后在 `.repo-setup.lock` 下安全迁移、初始化或验证插件拥有的 `.git`，检查固定分支、无 remote 和 push 阻断，并建立会话账本。
 2. `UserPromptSubmit` 先持久化真实请求并登记新回合，保存脱敏摘要、脱敏请求正文（最多 12,000 字符，明确标记截断）和 prompt SHA-256，再补偿未完成事务。登记锁超时时保留逐请求 pending，由该回合后续 Pre/Post/Stop 恢复；旧请求不能覆盖更新回合，子任务不能消费主回合请求。旧事务恢复失败不丢失当前请求。
 3. `PreToolUse` 在 `apply_patch`、`Edit`、`Write` 或明确写入型 shell 工具执行前取得本地回合所有权，并在短共享状态锁内发布写入前清单预留项；文件内容改由“回合 + 路径”独立锁读取，再短暂合并元数据，不能让慢快照阻塞无关会话认领。shell 支持常见命名/位置参数、命令链、调用运算符、重定向、目录和通配符展开；动态、未解析或快照失败的目标写入 `partial` 覆盖告警，不猜测路径，也不阻断命令。
 4. `PostToolUse` 补记执行后才暴露的路径；写入前内容不可用时只生成 partial `after-only-receipt`，不得冒充新增、删除或精确文本补丁。不同 writer 的 uncertainty 证据压缩到有界 scope 摘要；timeout `pending.json` 在压缩时原子取走并提升匿名高水位，乱序覆盖或并发 cleanup 不得漏掉外来写入。
@@ -57,7 +57,7 @@ sh "$SkillRoot/scripts/run_codex_p4_diff.sh" \
   --doctor
 ~~~
 
-检查 `ready`、`p4Mode`、`p4Writes`、`historyRoot`、`branch` 和 `legacyGitPointer`。`historyRoot` 应等于 owned 项目根；从子目录运行时可以是父目录。`branch` 应为 `codex/local-history`。真实/外来 Git 仓库、未知 `.git` 指针、remote 或错误分支都会停止自动提交，插件不会擅自接管、穿透或切换。首次多 client 歧义可用 `--port` 和 `--client` 显式诊断；已有 marker 的身份冲突必须修复 P4 登录/映射，不能借此改绑历史。
+检查 `ready`、`p4Mode`、`p4Writes`、`historyRoot`、`branch` 和 `legacyGitPointer`。默认 `historyRoot` 等于项目根。`externalHistory=true` 时，`historyRoot` 指向外部仓库，`projectRoot` 仍是 P4 工程根。`branch` 应为 `codex/local-history`。真实/外来 Git 仓库、未知 `.git` 指针、remote 或错误分支都会停止自动提交，插件不会擅自接管、穿透或切换。首次多 client 歧义可用 `--port` 和 `--client` 显式诊断；已有 marker 的身份冲突必须修复 P4 登录/映射，不能借此改绑历史。
 
 `doctor` 还检查 `indexLock` 和 `pendingRecoveryCount`；索引锁存在或有积压事务时 `ready=false`。事务的 `note-updated` 表示 commit 和审计 note 已写入，索引同步尚未完成，不等于文件历史丢失。遇到仍被占用的索引锁，恢复批次只反馈一次阻塞，不逐回合重复等待；未知来源的锁不会自动删除。仅收据事务没有索引更新时不获取索引锁。
 
@@ -65,7 +65,7 @@ sh "$SkillRoot/scripts/run_codex_p4_diff.sh" \
 
 需求及错误文本会遮盖常见英文凭据字段、中文密码/口令/密钥和 JSON 中的相应值。此规则不追溯改写旧 commit；已有凭据泄露需要单独处理，不能把新规则当作旧历史已清理。
 
-用 `--history-path` 输出项目 Git 根。GitHub Desktop 添加项目根后保持 `codex/local-history`，从 History 查看 `[Codex]` commit。Codex Review 的 `Commit` / `Branch` 可以读取 Git 历史；`Unstaged` 只显示尚未记录的工作树变化。
+用 `--history-path` 找到仓库目录。默认布局下，可把项目根添加到 GitHub Desktop，在 `codex/local-history` 分支查看 History。外置模式下用 `git -C "<historyRoot>" log --oneline` 查看历史，或用 `git -C "<historyRoot>" notes --ref=codex-p4-diff show <commit>` 查看回执。工程目录不包含 `.git`，Codex 在工程内的 Git 分支和提交视图可能不可用。
 
 ### 原生审阅卡与插件历史
 
@@ -93,7 +93,7 @@ git notes --ref=codex-p4-diff show <commit>
 
 ## 安全规则
 
-- 工程 `.git` 使用真实 P4 工作树。不要用 Git checkout、switch、discard、restore、reset、clean、merge 或 rebase 操作项目文件；通过正常 P4 流程恢复。
+- 本地历史仓库（含外置模式）使用真实 P4 工作树。不要用 Git checkout、switch、discard、restore、reset、clean、merge 或 rebase 操作项目文件；通过正常 P4 流程恢复。
 - 不要给仓库添加 remote。发现 remote 时停止自动提交并报告。
 - 不要恢复旧版 `pre-commit` 阻断；本地回合 commit 是核心行为。
 - 不要删除或修改旧版 P4 pending CL；升级只停止插件干预 P4。

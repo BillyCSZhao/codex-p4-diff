@@ -410,12 +410,49 @@ def project_key(context: dict[str, Any], project_root: Path) -> str:
     return f"{sanitize_component(project_root.name, 48)}-{sha256_text(identity)[:12]}"
 
 
+def history_location_file(project_root: Path) -> Path:
+    # Use a per-user path shared by the packaged desktop app and ordinary shells.
+    key = sha256_text(os.path.normcase(str(project_root.resolve())))
+    return Path.home() / ".codex-p4-diff" / "locations" / f"{key}.json"
+
+
+def history_root_for(project_root: Path) -> Path:
+    """Resolve an explicit migration. Never initialize over a missing external history."""
+    project = project_root.resolve()
+    location = history_location_file(project)
+    try:
+        raw = location.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return project
+    except OSError as exc:
+        raise OwnedHistoryContextError(f"无法读取历史仓库配置 {location}：{exc}") from exc
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict) or data.get("generatedBy") != TOOL_NAME:
+            raise ValueError("invalid location owner")
+        origin = Path(data["projectRoot"])
+        target = Path(data["historyRoot"])
+        if not origin.is_absolute() or origin.resolve() != project or not target.is_absolute():
+            raise ValueError("project or history path mismatch")
+        history = target.resolve()
+        if path_is_within(history, project) or path_is_within(project, history):
+            raise ValueError("overlapping project and history directories")
+        if os.path.lexists(project / ".git"):
+            raise ValueError("project contains a conflicting .git")
+        entry = history / ".git"
+        if not entry.is_dir() or entry.resolve() != entry or not owned_repo_marker(entry).is_file():
+            raise ValueError("external history or ownership marker missing")
+        return history
+    except (KeyError, ValueError, TypeError, RuntimeError, OSError) as exc:
+        raise OwnedHistoryContextError(f"无法验证外置历史仓库 {location}：{exc}") from exc
+
+
 def storage_paths(context: dict[str, Any], project_root: Path) -> dict[str, Path]:
     root = user_data_root() / "CodexP4Diff"
     key = project_key(context, project_root)
     return {
         "root": root,
-        "history": project_root.resolve(),
+        "history": history_root_for(project_root),
         "state": root / "State" / key,
     }
 
@@ -453,7 +490,7 @@ def owned_repo_marker(git_dir: Path) -> Path:
 
 def load_owned_history_marker(history_root: Path) -> dict[str, Any] | None:
     history_root = history_root.resolve()
-    git_entry = history_root / ".git"
+    git_entry = history_root_for(history_root) / ".git"
     if not git_entry.is_dir():
         return None
     marker_path = owned_repo_marker(git_entry)
@@ -516,7 +553,7 @@ def owned_legacy_git_pointer_target(project_root: Path) -> Path | None:
 def find_owned_project(start: Path) -> tuple[Path, dict[str, Any] | None] | None:
     current = start.resolve()
     for candidate in (current, *current.parents):
-        git_entry = candidate / ".git"
+        git_entry = history_root_for(candidate) / ".git"
         if not git_entry.exists():
             continue
         marker = load_owned_history_marker(candidate)
@@ -657,7 +694,7 @@ def resolve_project_p4_context(
             # Keep existing State/ownership/recovery keys and marker immutable.
             candidate["serverAddress"] = marker_server
         candidate["source"] = "owned-history-marker"
-        candidate["historyMarker"] = str(owned_repo_marker(project_root / ".git"))
+        candidate["historyMarker"] = str(owned_repo_marker(history_root_for(project_root) / ".git"))
         if connection_map_text:
             candidate["connectionMap"] = connection_map_text
         return candidate
@@ -700,7 +737,9 @@ def inspect_history_repo(
     require_push_blocker: bool = True,
 ) -> dict[str, Any]:
     executable = resolve_executable(git_exe, "git", "请安装 Git 2.x。")
-    history_root = project_root.resolve()
+    project_root = project_root.resolve()
+    paths = storage_paths(context, project_root)
+    history_root = paths["history"]
     pointer = history_root / ".git"
     if not pointer.is_dir():
         raise CodexP4DiffError(f"项目缺少可验证的本地 Git 历史：{pointer}")
@@ -708,13 +747,15 @@ def inspect_history_repo(
     top_level = Path(
         git_output(executable, history_root, ["rev-parse", "--show-toplevel"])
     ).resolve()
-    if top_level != history_root:
+    if top_level != project_root:
         raise CodexP4DiffError(
             f"Git 顶层目录不是 P4 项目根，拒绝使用：{top_level}"
         )
     git_dir = git_metadata_dir(executable, history_root)
+    if git_dir != pointer.resolve():
+        raise OwnedHistoryContextError(f"Git 元数据路径不匹配：{git_dir}")
     marker_path = owned_repo_marker(git_dir)
-    marker = load_owned_history_marker(history_root)
+    marker = load_owned_history_marker(project_root)
     if marker is None:
         raise CodexP4DiffError(
             f"项目已有 Git 仓库但缺少 {TOOL_NAME} 所有权标记，拒绝接管：{marker_path}"
@@ -755,7 +796,6 @@ def inspect_history_repo(
         if os.name != "nt" and not os.access(push_hook, os.X_OK):
             raise CodexP4DiffError(f"本地历史 pre-push 发布阻断不可执行：{push_hook}")
 
-    paths = storage_paths(context, history_root)
     return {
         "gitExe": executable,
         "gitDir": git_dir,
@@ -775,11 +815,17 @@ def ensure_history_repo(
 ) -> dict[str, Any]:
     executable = resolve_executable(git_exe, "git", "请安装 Git 2.x。")
     paths = storage_paths(context, project_root)
-    history_root = project_root.resolve()
+    history_root = paths["history"]
     state_root = paths["state"]
     state_root.mkdir(parents=True, exist_ok=True)
 
     pointer = history_root / ".git"
+    if history_root != project_root.resolve():
+        # External histories are provisioned separately. Never init, detach or
+        # switch in this path, including when storage is temporarily offline.
+        history = inspect_history_repo(context, project_root, git_exe=executable)
+        history.pop("gitDir", None)
+        return history
     if pointer.is_file():
         migration = detach_legacy_git_pointer(history_root)
         if not migration.get("removed"):
@@ -963,20 +1009,22 @@ def doctor_report(
         report["historyRoot"] = str(history["historyRoot"])
         report["baseCommit"] = history["baseCommit"]
         report["branch"] = HISTORY_BRANCH
-        report["checks"].append({"name": "project-local-git-history", "ok": True})
+        external = history["historyRoot"] != project_root.resolve()
+        report["externalHistory"] = external
+        report["checks"].append({"name": "external-git-history" if external else "project-local-git-history", "ok": True})
         pointer = project_root.resolve() / ".git"
         report["legacyGitPointer"] = str(pointer) if pointer.is_file() else None
         report["checks"].append(
             {
-                "name": "project-git-root",
-                "ok": pointer.is_dir(),
+                "name": "project-no-git-entry" if external else "project-git-root",
+                "ok": not os.path.lexists(pointer) if external else pointer.is_dir(),
                 "hint": "运行 --detach-legacy-review 移除旧版工具拥有的 .git 指针。"
                 if pointer.is_file()
                 else None,
             }
         )
         state_root = storage_paths(context, project_root)["state"]
-        lock_path = project_root / ".git" / "index.lock"
+        lock_path = history["historyRoot"] / ".git" / "index.lock"
         lock_exists = lock_path.exists()
         report["indexLock"] = {"path": str(lock_path), "exists": lock_exists,
                                "ownerRecorded": (state_root / "index-lock-owner.json").is_file()}

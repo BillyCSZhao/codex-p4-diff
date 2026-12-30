@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.0 - 2026-12-30
+
+- Resolve registered external Git directories from nested project paths. Keep the P4 working tree, existing State key, fixed branch and notes. Upgrading does not relocate repositories.
+- Validate external history ownership, Git metadata and working tree before use. Refuse to initialize over a missing external repository or conflicting project entry.
+- Report the storage mode and actual index lock location in Doctor. Cover nested commits, notes, missing repositories, conflicts and invalid mappings in tests.
+
 ## 0.7.0 - 2026-12-12
 
 - Keep a validated goal in the subject when some paths can only be recorded as receipts. Mark the subject with `目标 ·` and withhold unverified implementation and test claims. Reject file-only report titles and preserve existing commits.
