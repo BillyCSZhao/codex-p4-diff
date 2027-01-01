@@ -1894,6 +1894,12 @@ def analyze_tool_paths(ctx: AuditContext, event: dict[str, Any]) -> ToolPathAnal
         paths.extend(parse_apply_patch_paths(patch_text, cwd, ctx.project_root, warnings=warnings))
         if patch_text and not paths and not warnings:
             warnings.append("apply-patch-target-unresolved")
+        # A known external patch is not an unknown write anywhere in this project.
+        # Keep the scope warning, including on mixed patches, without tainting other turns.
+        if (not paths and metadata_paths and len(metadata_paths) == len(warnings)
+                and set(warnings) == {"apply-patch-outside-project"}
+                and all(not (cwd / name).is_relative_to(ctx.project_root) for name in metadata_paths)):
+            mutating = False
     for value in walk_path_values(tool_input):
         path = resolve_candidate_path(ctx, value, cwd)
         if path is not None and path not in paths:

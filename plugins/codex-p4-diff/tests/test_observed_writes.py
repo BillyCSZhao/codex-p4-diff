@@ -12,6 +12,23 @@ observe = audit.observe
 
 
 class ObservationTests(DescriptionWorkflowBase):
+    def test_outside_patch_does_not_disqualify_another_sessions_files(self):
+        self.write("local.cpp", "value\n")
+        other = self.make_context(self.ctx.state_root.parents[2], self.project, "plugin-maintenance")
+        self.assertEqual(self.ctx.state_root, other.state_root)
+        self.start_turn(other, "elsewhere")
+        patch = "*** Update File: " + str(self.project.parent / "plugin.py") + "\n"
+        event = dict(tool_name="apply_patch", turn_id="elsewhere", tool_use_id="outside",
+                     tool_input={"command": patch}, hook_event_name="PreToolUse")
+        self.assertEqual(audit.prepare_tool(other, event), 0)
+        self.assertIn("apply-patch-outside-project", event["_codexP4DiffWarnings"])
+        audit.finish_tool(other, dict(event, hook_event_name="PostToolUse"))
+        self.assertFalse(audit.has_foreign_uncertainty_since(self.ctx, "parent", "local.cpp", 0))
+        self.report()
+        note = self.receipt(self.finalize(self.ctx, "parent")["commit"])
+        self.assertEqual(note["files"][0]["ownershipAttribution"], "exact")
+        self.assertEqual(self.git("show", "HEAD:local.cpp"), (self.project / "local.cpp").read_bytes())
+
     def event(self, command):
         return dict(hook_event_name="PreToolUse", tool_name="Bash", turn_id="parent",
                     tool_use_id="call", cwd=str(self.project), tool_input={"command": command})
