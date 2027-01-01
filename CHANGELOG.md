@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.8.1 (unreleased)
+## 0.8.1 - 2027-01-01
 
 - Allow scripts to declare literal output files in leading `# codex-p4-write` comments so they use the same before snapshots and ownership checks as direct edits.
 - Recover a live turn when hooks start after the prompt. Keep file claims across long pauses, request the missing report at Stop and recover an interrupted turn on the next prompt. Preserve the warning about missing earlier events and keep unconfirmed child writes separate.
