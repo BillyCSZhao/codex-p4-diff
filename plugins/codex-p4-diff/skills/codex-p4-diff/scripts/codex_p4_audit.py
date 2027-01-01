@@ -23,6 +23,7 @@ from typing import Any, Iterable
 
 import codex_p4_diff as bridge
 import codex_p4_description as description
+import codex_p4_review as review
 
 
 MAX_CAPTURE_BYTES = int(os.environ.get("CODEX_P4_DIFF_MAX_BLOB_BYTES", 8 * 1024 * 1024))
@@ -2404,13 +2405,16 @@ def normalize_ownership_registry(
         lease_until = current.get("leaseUntilEpoch", float(current.get("updatedEpoch") or 0) + OWNERSHIP_LEASE_SECONDS)
         if lease_until <= now_epoch:
             session_id = current["sessionId"]
-            if not current.get("writerBusy") and session_id not in sessions:
+            # A rejected patch can have a PreToolUse without a PostToolUse.
+            # Keep its token for an active turn, without extending the lock for other owners.
+            discard_busy = current.get("writerBusy") and current.get("writerToolName") != "apply_patch"
+            if not discard_busy and session_id not in sessions:
                 sessions[session_id] = read_json_if_exists(
                     legacy_session_root(ctx, session_id) / "session.json", {}
                 )
             owner_session = sessions.get(session_id, {})
             # Completed tools may wait for a long build in the current user turn.
-            if (current.get("writerBusy") or not isinstance(owner_session, dict)
+            if (discard_busy or not isinstance(owner_session, dict)
                     or owner_session.get("status") == "ended"
                     or not current.get("turnId")
                     or (owner_session.get("activeTurnId") != current.get("turnId")
@@ -2575,6 +2579,7 @@ def claim_paths(
     allow_live_supersede: bool = False,
     writer: dict[str, Any] | None = None,
     tool_use_id: str | None = None,
+    tool_name: str = "",
 ) -> ClaimResult:
     registry, _ = read_ownership_registry(ctx)
     for warning in registry.get("recoveryWarnings", []):
@@ -2602,6 +2607,23 @@ def claim_paths(
         key = ownership_key(relative)
         current = records.get(key)
         writer_conflict = False
+        same_writer = bool(
+            current and writer and current.get("sessionId") == ctx.session_id
+            and current.get("turnId") == turn_id
+            and current.get("writerTurnId") == writer.get("turnId")
+            and current.get("writerAgentId") == writer.get("agentId")
+        )
+        # Only this writer can continue its patch. Never bind an old Post to a new call.
+        patch_retry = bool(same_writer and current.get("writerToolName") == "apply_patch"
+                           and tool_name == "apply_patch" and tool_use_id and current.get("writerToolUseId"))
+        if patch_retry and allow_live_supersede and current["writerToolUseId"] != tool_use_id:
+            continue
+        if patch_retry and current.get("writerBusy") and not allow_live_supersede:
+            original = owner_manifest_entry(ctx, relative, current) or {}
+            patch_retry = (not original.get("snapshotPending")
+                           and original.get("ownershipGeneration") == current.get("generation"))
+        if patch_retry and session.get("activeTurnId") == turn_id:
+            current["leaseUntilEpoch"] = lease_until
         current_live = isinstance(current, dict) and owner_record_is_live(ctx, relative, current, now_epoch)
         if current_live:
             current_session = current.get("sessionId")
@@ -2629,8 +2651,8 @@ def claim_paths(
                 )
             if writer and current_session == ctx.session_id and current_turn == turn_id:
                 writer_conflict = bool(current.get("writerBusy")) and (
-                    current.get("writerTurnId", current_turn) != writer.get("turnId")
-                    or (tool_use_id and current.get("writerToolUseId") and
+                    not same_writer
+                    or (not patch_retry and tool_use_id and current.get("writerToolUseId") and
                         current.get("writerToolUseId") != tool_use_id)
                 )
                 if writer_conflict and not allow_live_supersede:
@@ -2668,6 +2690,7 @@ def claim_paths(
             records[key].update({
                 "writerTurnId": writer.get("turnId"),
                 "writerAgentId": writer.get("agentId"),
+                "writerToolName": tool_name,
                 "writerToolUseId": tool_use_id,
                 "writerBusy": not allow_live_supersede,
             })
@@ -3493,6 +3516,8 @@ def turn_commit_message(ctx: AuditContext, event_record: dict[str, Any]) -> str:
     if event_record.get("descriptionVersion") == 1:
         return "\n".join([
             subject, "", *description.body_lines(event_record),
+            *(["Git 父版本与本回合起点不同。请按审计 note 的 textPatch 或 reviewRefs 核对本回合差异。"]
+              if event_record.get("reviewRequired") else []),
             f"Request: {event_record.get('requestText') or event_record.get('promptSummary') or 'Codex file changes'}",
             f"Request-Capture: {event_record.get('requestCapture') or 'legacy-summary-only'}",
             *[f"Request-Update: {item['requestText']}" for item in event_record.get("requestUpdates", [])],
@@ -3596,21 +3621,18 @@ def prepare_turn_transaction(
             history_state = "after-only-receipt"
         elif relative in staged:
             history_state = "staged-receipt-only"
-        elif after.get("captured") and after_data is not None:
-            if parent_data is None:
-                updates[relative] = after_data
+        elif (change.get("ownershipAttribution") == "exact"
+              and before.get("captured") and after.get("captured")
+              and (not before["exists"] or before_data is not None)
+              and (not after["exists"] or after_data is not None)):
+            updates[relative] = after_data
+            if parent_data != before_data:
+                # A P4 sync can change the worktree between turns. Keep both baselines.
+                history_state = "baseline-drift"
+            elif parent_data is None:
                 history_state = "first-touch"
-            elif before.get("captured") and before_data is not None and parent_data == before_data:
-                updates[relative] = after_data
-                history_state = "exact"
             else:
-                history_state = "drifted-receipt-only"
-        elif not after.get("exists"):
-            if parent_data is not None and before.get("captured") and parent_data == before_data:
-                updates[relative] = None
-                history_state = "exact-delete"
-            else:
-                history_state = "delete-receipt-only"
+                history_state = "exact" if after["exists"] else "exact-delete"
         change["historyState"] = history_state
 
     summary_record = build_change_summary(ctx, turn_id, stop_event, changes)
@@ -3648,6 +3670,7 @@ def prepare_turn_transaction(
         "coverageWarnings": warning_records,
         "stateWarnings": list(session.get("stateWarnings") or []),
         "files": changes,
+        "reviewRequired": any(item["historyState"] == "baseline-drift" for item in changes),
         "textPatch": "\n".join(patches) if patches else None,
     }
     message = turn_commit_message(ctx, event_record)
@@ -3769,6 +3792,33 @@ def rebase_prepared_transaction(
     return transaction
 
 
+def publish_turn_review(ctx: AuditContext, turn_id: str, transaction: dict[str, Any]) -> None:
+    record = transaction["auditRecord"]
+    if not record.get("reviewRequired") or record.get("reviewRefs"):
+        return
+    # Publish only after the branch CAS, so a retried transaction uses the final candidate.
+    overrides: dict[str, bytes | None] = {}
+    try:
+        for item in record["files"]:
+            path = item["path"]
+            if path not in transaction["updateEntries"]:
+                continue
+            data = None
+            if item["before"]["exists"]:
+                name = sha256_bytes(path.encode("utf-8")) + ".bin"
+                data = (turn_root(ctx, turn_id) / "before-blobs" / name).read_bytes()
+                if sha256_bytes(data) != item["before"]["sha256"]:
+                    raise AuditError("Invalid before snapshot")
+            overrides[path] = data
+        if overrides:
+            record["reviewRefs"] = review.create_review_refs(
+                ctx, turn_id, transaction["candidateCommit"], overrides, commit_tree=commit_tree
+            )
+    except (OSError, ValueError, AuditError, bridge.CodexP4DiffError):
+        # The branch is already durable. Never lose its note or index sync to a review error.
+        record_transaction_warning(transaction, "exact-review-unavailable")
+
+
 def resume_turn_transaction(
     ctx: AuditContext, turn_id: str, transaction: dict[str, Any]
 ) -> tuple[str, str, dict[str, Any]]:
@@ -3816,6 +3866,7 @@ def resume_turn_transaction(
         atomic_write_json(transaction_path(ctx, turn_id), transaction)
 
     if transaction.get("phase") == "ref-updated":
+        publish_turn_review(ctx, turn_id, transaction)
         attach_audit_note(ctx, candidate, transaction["auditRecord"])
         transaction["phase"] = "note-updated"
         transaction["updatedAt"] = utc_now()
@@ -3853,7 +3904,16 @@ def resume_turn_transaction(
         transaction["updatedAt"] = utc_now()
         atomic_write_json(transaction_path(ctx, turn_id), transaction)
     description.save_result(ctx, turn_id, transaction["auditRecord"])
-    return candidate, str(transaction["auditNotesRef"]), dict(transaction["summaryRecord"])
+    summary = dict(transaction["summaryRecord"])
+    summary["archivedFiles"] = sum(
+        blob != transaction["indexBefore"].get(path)
+        for path, blob in transaction["updateEntries"].items()
+    )
+    record = transaction["auditRecord"]
+    summary["reviewFiles"] = (len(transaction["updateEntries"]) - summary["archivedFiles"]
+                              if record.get("reviewRefs") else 0)
+    summary["receiptOnlyFiles"] = len(record["files"]) - summary["archivedFiles"] - summary["reviewFiles"]
+    return candidate, str(transaction["auditNotesRef"]), summary
 
 
 def transaction_is_valid(
@@ -4387,6 +4447,7 @@ def prepare_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
                     ctx, session, turn_id, paths,
                     writer=event.get("_codexP4DiffWriter"),
                     tool_use_id=str(event.get("tool_use_id") or "") or None,
+                    tool_name=tool_name,
                 )
                 for path in paths:
                     relative = relative_path(ctx, path)
@@ -4483,6 +4544,7 @@ def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
                 ctx, session, turn_id, paths, allow_live_supersede=True,
                 writer=event.get("_codexP4DiffWriter"),
                 tool_use_id=str(event.get("tool_use_id") or "") or None,
+                tool_name=str(event.get("tool_name") or ""),
             )
             if claim.superseded_paths:
                 warnings.append("posttool-ownership-conflict-after-execution")
@@ -4631,6 +4693,9 @@ def finish_committed_turn(
         "commit": commit,
         "branch": ctx.branch,
         "files": file_count,
+        "archivedFiles": summary_record.get("archivedFiles", 0),
+        "reviewFiles": summary_record.get("reviewFiles", 0),
+        "receiptOnlyFiles": summary_record.get("receiptOnlyFiles", 0),
         "summary": summary_record["changeSummary"],
         "summarySource": summary_record["changeSummarySource"],
         "descriptionStatus": summary_record.get("descriptionStatus"),
@@ -4862,8 +4927,12 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
                 candidate = Path(str(snapshot_path))
                 if candidate.is_file():
                     before_data = candidate.read_bytes()
+                    if sha256_bytes(before_data) != before.get("sha256"):
+                        before_data = None
             patch = ""
-            if before_available and attribution_current:
+            if before_available and attribution_current and (
+                not before.get("exists") or before_data is not None
+            ) and (not after.get("exists") or after_data is not None):
                 patch = build_file_diff(
                     relative,
                     before_data if before.get("exists") else None,
@@ -5172,7 +5241,9 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             return additional_context(
                 event_name,
                 f"本回合已提交本地 Git {result['commit'][:12]} 到 {result['branch']}，"
-                f"共 {result['files']} 个文件；P4 未被修改{coverage_suffix}{description.feedback(result)}。"
+                f"检测到 {result['files']} 个文件，分支差异 {result['archivedFiles']} 个，"
+                f"仅在独立审阅中 {result['reviewFiles']} 个，仅收据 {result['receiptOnlyFiles']} 个。"
+                f"P4 未被修改{coverage_suffix}{description.feedback(result)}。"
             )
         if result["status"] == "already-committed":
             commit = str(result.get("commit") or "")

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1 (unreleased)
+
+- Keep the original snapshot when the same writer retries a rejected patch without a completion event. Late notifications cannot release the replacement patch. Other writers still respect active claims.
+- Record the final file even if a P4 sync changed the starting content since the previous Git commit. Store exact before and after versions under separate local review refs when the baselines differ.
+- Report branch changes, review-only files and receipt-only files separately. Preserve existing staged files and refuse to attribute a path that another turn took over.
+
 ## 0.8.0 - 2026-12-30
 
 - Resolve registered external Git directories from nested project paths. Keep the P4 working tree, existing State key, fixed branch and notes. Upgrading does not relocate repositories.

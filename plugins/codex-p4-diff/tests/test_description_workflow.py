@@ -63,6 +63,120 @@ class DescriptionWorkflowBase(AuditTestCase):
 
 
 class DescriptionWorkflowTest(DescriptionWorkflowBase):
+    def patch(self, call, *names, agent=None):
+        event = {"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                 "turn_id": "child" if agent else "parent", "tool_use_id": call,
+                 "tool_input": {"patch": "".join(f"*** Update File: {name}\n" for name in names)}}
+        if agent:
+            event["agent_id"] = agent
+        self.assertEqual(audit.prepare_tool(self.ctx, event), len(names))
+        return event
+
+    def test_patch_retry_without_post_keeps_first_snapshot_and_all_files(self):
+        path = self.project / "existing.cpp"
+        path.write_bytes(b"original\n")
+        failed = self.patch("rejected", "existing.cpp", "new.h")
+        retry = self.patch("retry", "existing.cpp", "new.h")
+        failed["hook_event_name"] = "PostToolUse"
+        audit.finish_tool(self.ctx, failed)
+        with self.assertRaises(audit.OwnershipConflict):
+            self.patch("different-writer", "existing.cpp", agent="other")
+        path.write_bytes(b"first edit\n")
+        (self.project / "new.h").write_bytes(b"new\n")
+        retry["hook_event_name"] = "PostToolUse"
+        audit.finish_tool(self.ctx, retry)
+        self.patch("failed-again", "existing.cpp")
+        with mock.patch.object(audit.time, "time", return_value=audit.time.time() + 3600):
+            self.write("other.cpp", "other\n")
+            last = self.patch("late-retry", "existing.cpp")
+            path.write_bytes(b"final\n")
+            last["hook_event_name"] = "PostToolUse"
+            audit.finish_tool(self.ctx, last)
+        self.report()
+        result = self.finalize(self.ctx, "parent")
+        note = self.receipt(result["commit"])
+        self.assertEqual(note["descriptionStatus"], "accepted")
+        self.assertEqual(note["auditCoverage"], "exact")
+        self.assertIn("-original\n+final", note["textPatch"])
+        self.assertEqual(self.git("show", "HEAD:existing.cpp"), b"final\n")
+        self.assertEqual(self.git("show", "HEAD:new.h"), b"new\n")
+        self.assertEqual(result["archivedFiles"], 3)
+
+    def test_drift_uses_worktree_before_for_review_and_updates_branch(self):
+        self.write("edited.txt", "old Git\n")
+        self.write("gone.txt", "old Git\n")
+        self.finalize(self.ctx, "parent")
+        self.start_turn(self.ctx, "next")
+        for name in ("edited.txt", "gone.txt"):
+            path = self.project / name
+            path.write_bytes(b"P4 baseline\n")
+            audit.record_before_path(self.ctx, "next", path)
+        (self.project / "edited.txt").write_bytes(b"new\n")
+        (self.project / "gone.txt").unlink()
+        result = self.finalize(self.ctx, "next")
+        note = self.receipt(result["commit"])
+        self.assertEqual(self.git("show", "HEAD:edited.txt"), b"new\n")
+        self.assertEqual(self.git("ls-tree", "HEAD", "gone.txt"), b"")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), b"")
+        self.assertIn("-P4 baseline", note["textPatch"])
+        self.assertNotIn("old Git", note["textPatch"])
+        self.assertEqual(result["archivedFiles"], 2)
+        refs = note["reviewRefs"]
+        self.assertEqual(self.git("show", refs["beforeRef"] + ":edited.txt"), b"P4 baseline\n")
+        self.assertEqual(self.git("show", refs["afterRef"] + ":edited.txt"), b"new\n")
+        self.assertEqual(self.git("rev-list", "--count", "HEAD~2..HEAD").strip(), b"2")
+        self.start_turn(self.ctx, "third")
+        audit.record_before_path(self.ctx, "third", self.project / "edited.txt")
+        (self.project / "edited.txt").write_bytes(b"next\n")
+        third = self.receipt(self.finalize(self.ctx, "third")["commit"])
+        self.assertEqual(third["files"][0]["historyState"], "exact")
+
+    def test_expired_patch_taken_by_another_session_is_not_reclaimed(self):
+        path = self.project / "taken.cpp"
+        self.patch("rejected", "taken.cpp")
+        other = self.make_context(Path(self.temp.name) / "state", self.project, "another")
+        self.start_turn(other, "other")
+        event = {"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                 "turn_id": "other", "tool_use_id": "other-write",
+                 "tool_input": {"patch": "*** Add File: taken.cpp\n"}}
+        with self.assertRaises(audit.OwnershipConflict):
+            audit.prepare_tool(other, event)
+        with mock.patch.object(audit.time, "time", return_value=audit.time.time() + 3600):
+            audit.prepare_tool(other, event)
+            path.write_bytes(b"someone else's change\n")
+            with self.assertRaises(audit.OwnershipConflict):
+                self.patch("retry", "taken.cpp")
+            result = self.finalize(self.ctx, "parent")
+        self.assertEqual(result["receiptOnlyFiles"], 1)
+        self.assertEqual(self.git("ls-tree", "HEAD", "taken.cpp"), b"")
+        self.assertEqual(self.receipt(result["commit"])["files"][0]["ownershipAttribution"], "superseded")
+
+    def test_first_touch_deletion_keeps_binary_before_in_review(self):
+        path = self.project / "removed.bin"
+        path.write_bytes(b"old\x00binary")
+        self.patch("removed", "removed.bin")
+        path.unlink()
+        self.report()
+        result = self.finalize(self.ctx, "parent")
+        note = self.receipt(result["commit"])
+        self.assertEqual(note["descriptionStatus"], "accepted")
+        self.assertEqual(result["archivedFiles"], 0)
+        self.assertEqual(result["reviewFiles"], 1)
+        self.assertEqual(result["receiptOnlyFiles"], 0)
+        self.assertEqual(self.git("show", note["reviewRefs"]["beforeRef"] + ":removed.bin"), b"old\x00binary")
+        self.assertEqual(self.git("ls-tree", note["reviewRefs"]["afterRef"], "removed.bin"), b"")
+
+    def test_review_failure_does_not_block_note_or_index(self):
+        path = self.project / "file.txt"
+        path.write_bytes(b"base\n")
+        self.write("file.txt", "after\n")
+        with mock.patch.object(audit.review, "create_review_refs", side_effect=OSError("offline")):
+            result = self.finalize(self.ctx, "parent")
+        self.assertIn("exact-review-unavailable", result["coverageWarnings"])
+        self.assertIn("-base", self.receipt(result["commit"])["textPatch"])
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), b"")
+        self.assertEqual(self.git("show", "HEAD:file.txt"), path.read_bytes())
+
     def test_main_and_child_changes_have_semantics_and_distinct_verification(self):
         self.write("Source/Panel.cpp", "register marker\n")
         self.write("Source/Selection.cpp", "select editable owner\n", child=True)

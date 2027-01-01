@@ -133,7 +133,7 @@ def describe(report_path: Path, session_id: str, turn_id: str, changes: list[dic
                    "verification": list(checked.values()), "limitations": text_list(report.get("limitations", []))}
         result["reportValidation"] = "accepted"
         if check_archive and any(item.get("ownershipAttribution") != "exact"
-                or item.get("historyState") not in {"first-touch", "exact", "exact-delete"}
+                or item.get("historyState") not in {"first-touch", "exact", "exact-delete", "baseline-drift"}
                 or any(type(state.get("exists")) is not bool
                        or (state.get("exists") and not state.get("sha256"))
                        for state in (item["before"], item["after"])) for item in changes):
@@ -217,6 +217,7 @@ def save_result(ctx: Any, turn_id: str, record: dict[str, Any]) -> None:
         "goal": record.get("changeGoal") or (record.get("changeDescription") or {}).get("title"),
         "repairExhausted": bool(record.get("descriptionRepairExhausted")),
         "description": record.get("changeDescription"),
+        "reviewRefs": record.get("reviewRefs"),
         "files": [{**item, "ownershipAttribution": original.get("ownershipAttribution"),
                    "historyState": original.get("historyState")}
                   for item, original in zip(diff_facts(record.get("files", [])),

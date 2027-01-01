@@ -73,8 +73,8 @@ Git 收尾期间不长期占用 `.state.lock`。写入 committed/no-change/faile
 
 - 小文件直接以真实工程相对路径进入 commit，Codex Review 和 GitHub Desktop 显示真实文件 Diff。
 - 首次接触已有 P4 文件时，Git 父提交没有该路径，因此 commit Diff 显示完整新增；note 中的 `textPatch` 保存精确写入前后差异。
-- 若 Git HEAD 内容与 Hook 捕获的写入前内容不一致，标记 `drifted-receipt-only`，不把外部变化冒充 Codex 修改。
-- 删除仅在 Git HEAD 与捕获前内容一致时进入 commit，否则用 `delete-receipt-only` 记录。
+- 对归属明确、快照完整、未暂存的文件，当 Git 父版本和回合起点不同时，记录 `baseline-drift` 并更新分支中的最终内容或删除该路径。父子提交间可能还包含回合前的外部变化。
+- 上述回合还会在 `refs/codex-p4-diff/review/` 下保存独立的前后版本，不切换分支或改动主索引。从 note 或 `description-result.json` 读取 `reviewRefs`，用 `git diff <beforeRef> <afterRef>` 比较。首次接触即删除或改回父版本时，分支上没有该路径的差异，仍可在此查看。独立审阅创建失败会提示 `exact-review-unavailable`，保留分支提交、收据及可用的文本补丁。
 - Stop-time after 冻结失败时使用 `deferred-after-unavailable-receipt-only`，只保留 unknown after 收据，不从后来工作树补内容。
 - 目标路径已有 staged 内容时标记 `staged-receipt-only`，保留哈希、动作和 P4 元数据，但不把该路径的工作树内容写入回合树。
 - 超过 8 MiB 的文件默认只记录收据，不写入 Git blob。
@@ -150,7 +150,7 @@ Shell hooks 同时匹配 `shell_command` 和 `exec_command`，读取 `command` �
 
 ### 同一路径被另一个会话锁定
 
-先确认提示的是同一真实文件而不是目录或普通字符串。记录只有在租约未过期且 session、活跃回合、状态和 `before.json` 均匹配时才有效；默认租约十分钟，并在同回合继续认领路径时续期。成功、无变化或失败收尾都会释放路径。不要通过 P4 reopen 解决。
+先核对提示中的写入者和文件路径。若补丁校验失败后宿主没有发送 PostToolUse，同一写入者在同一回合可立即重试补丁，最初快照保持不变。迟到的旧通知不能释放新调用的占用。租约到期后其他回合仍可接管，旧回合不能重新认领已转交的修改。不要通过 P4 reopen 解决。
 
 ### commit 失败
 

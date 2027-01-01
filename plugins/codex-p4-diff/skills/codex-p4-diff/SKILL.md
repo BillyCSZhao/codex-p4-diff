@@ -23,7 +23,9 @@ description: 在 P4 工程对应的固定本地 Git 分支中记录所有 Codex 
 
 不要通过插件调用 `change`、`edit`、`add`、`delete`、`reconcile`、`reopen`、`revert`、`shelve` 或 `submit`。P4 checkout、变更列表归属和提交继续由用户、P4V、Unreal Source Control 或项目工具负责。
 
-跨会话同路径冲突只使用 `%LOCALAPPDATA%\CodexP4Diff\State` 的本地所有权记录判断，不读取或修改 P4 changelist 归属。schema 8 所有权使用默认十分钟的可续期租约和 registry-epoch 随机 claim token，并校验所属 session、当前回合、状态和写入前清单；registry 重建、token 接管、过期或失活都会让旧回合降级为收据。Windows ownership key 忽略大小写但保留原始显示形式。只有另一个仍活跃的回合已认领同一真实文件时才停止写入并报告 session/turn ID。
+同路径冲突使用 `%LOCALAPPDATA%\CodexP4Diff\State` 中的本地记录判断，不读取或修改 P4 changelist 归属。默认租约为十分钟。Windows 忽略路径大小写，保留原始显示形式。同一会话、回合和写入者重试 `apply_patch` 时复用最早快照。即使旧调用缺少结束通知，只要凭证仍匹配且无人接管，也可以继续。其他会话或并行写入者的有效认领仍会阻止写入。登记表重建或凭证被替换时，旧回合仅保留收据。
+
+当 P4 同步等操作改变了回合起点，Git 父版本与写入前快照可能不同。对归属明确、快照完整且未暂存的文件，分支记录最终内容，审计 note 的 `reviewRefs` 提供独立的前后版本。运行 `git -C "<historyRoot>" diff <beforeRef> <afterRef>` 查看实际回合差异。Stop 分别显示分支差异、仅在独立审阅中可见和仅保留收据的文件数。
 
 ## 自动生命周期
 
