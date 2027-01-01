@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[English](README.md) | 当前公开版本：[v0.9.2](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.9.2)
+[English](README.md) | 当前公开版本：[v1.0.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v1.0.0)
 
 Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不修改 Perforce：
 
@@ -11,6 +11,22 @@ Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不
 - P4 只允许只读查询，不创建、修改或提交 changelist。
 
 工程历史只保存在本地，不配置 remote，并通过 `pre-push` 阻止发布。公开仓库仅分发插件源码。
+
+## v1.0.0 更新
+
+Windows 可以按工程开启实际写入跟踪。插件按工具调用收集 PowerShell 和子进程的写入日志，用 NTFS 文件 ID 核对变化。动态生成的路径和隔离模式的 Python 脚本也能被发现。原有写前快照和归属检查继续生效。
+
+更新后审阅并信任 8 个 Hooks。将下面的两个占位符换成插件安装目录和已有本地历史的工程目录。先检查支持情况，将 `--status` 换为 `--enable` 开启，换为 `--disable` 关闭。每个工程默认关闭。
+
+```powershell
+python -X utf8 -B "<plugin>/skills/codex-p4-diff/scripts/codex_p4_observe.py" --workspace "<project>" --status
+```
+
+需要标准目录下的 Visual Studio 2022 x64 MSBuild Tracker 和可读取的 NTFS 日志。跟踪时会启动不加载用户配置的子 PowerShell，首次基线和每次工具启动均有额外开销。临时日志的内容和保留范围见[隐私说明](PRIVACY.md)。
+
+基线只读取 Git 已知文件和当前 P4 打开的文件，最多 1 万个、384 MiB，有时间限制。每次工具最多接纳 512 个工程路径，保留忽略规则和文件大小限制。共享编辑器、脱离跟踪的进程、并发写入、缺失原文、日志中断和不支持的命令仍可能造成遗漏。核对提交时请查看审计记录。
+
+原文缺失时，归属和最终内容可核对且未超限、未暂存的文件会单独存入本地 Git。可从报告或审计记录中找到 `observedAfterRef`，在历史仓库用 `git cat-file blob <引用>` 取回。该路径不写入分支差异。对于超长路径，跟踪器有时只能报告访问，仍需核对 NTFS 变化。
 
 ## v0.9.2 更新
 
@@ -81,7 +97,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.9.2`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
+确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `1.0.0`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
 
 安装后重启 Codex，信任插件 Hooks，在 P4 工程目录中创建新任务。已经打开的旧任务不会热加载新版 Hook。
 
@@ -95,7 +111,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-如果 `plugin add` 提示已经安装，或者版本仍低于 `0.9.2`，只重装公开 marketplace 下的这个插件：
+如果 `plugin add` 提示已经安装，或者版本仍低于 `1.0.0`，只重装公开 marketplace 下的这个插件：
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -107,7 +123,7 @@ codex plugin list --json
 
 可直接发给其他 Codex 会话的更新提示词：
 
-> 请将 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版（v0.9.2 或更高）。先等正在写文件的回合结束，核对来源和版本，仅刷新该市场。若固定在旧标签，确认来源后将该市场切到同仓库 main，必要时仅重装这个公开插件。保留个人开发版、其他插件、所有本地 Git 历史、State 和外置路径配置，避免双份 Hooks 同时启用。核对更新后的实际版本。对已有 P4 工程用 initialize=False 运行 Doctor，报告历史路径和 Hooks 信任状态。提醒我重启 Codex、审阅并信任 8 个 Hooks，再新建任务。
+> 请将 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版（v1.0.0 或更高）。先等正在写文件的回合结束，核对来源和版本，仅刷新该市场。若固定在旧标签，确认来源后将该市场切到同仓库 main，必要时仅重装这个公开插件。保留个人开发版、其他插件、所有本地 Git 历史、State 和外置路径配置，避免双份 Hooks 同时启用。核对更新后的实际版本。对已有 P4 工程用 initialize=False 运行 Doctor，报告历史路径和 Hooks 信任状态。提醒我重启 Codex、审阅并信任 8 个 Hooks，再新建任务。
 
 ## 自动记录规则
 

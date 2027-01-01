@@ -26,6 +26,7 @@ from codex_p4_diff import io_path
 import codex_p4_description as description
 import codex_p4_review as review
 import codex_p4_python as python_writes
+import codex_p4_observe as observe
 from codex_p4_powershell import expand_writes
 
 
@@ -1945,6 +1946,12 @@ def is_probably_binary(data: bytes) -> bool:
     return controls / len(sample) > 0.08
 
 
+def capture_limit(path: Path) -> int:
+    if path.suffix.lower() == ".dll" and "CODEX_P4_DIFF_MAX_BLOB_BYTES" not in os.environ:
+        return 64 * 1024 * 1024
+    return MAX_CAPTURE_BYTES
+
+
 def snapshot_metadata(path: Path, capture_path: Path | None = None) -> dict[str, Any]:
     path = io_path(path)
     if not path.exists() or not path.is_file():
@@ -1957,10 +1964,7 @@ def snapshot_metadata(path: Path, capture_path: Path | None = None) -> dict[str,
             "snapshotPath": None,
         }
     size = path.stat().st_size
-    limit = MAX_CAPTURE_BYTES
-    # Capture deployed editor DLLs without expanding the limit for debug symbols or assets.
-    if path.suffix.lower() == ".dll" and "CODEX_P4_DIFF_MAX_BLOB_BYTES" not in os.environ:
-        limit = 64 * 1024 * 1024
+    limit = capture_limit(path)
     if size <= limit:
         data = path.read_bytes()
         binary = is_probably_binary(data)
@@ -3689,6 +3693,7 @@ def prepare_turn_transaction(
     turn_paths = sorted(str(change["path"]) for change in changes)
     staged = staged_turn_paths(ctx, parent, turn_paths)
     updates: dict[str, bytes | None] = {}
+    observed_after = []
 
     for change in changes:
         relative = str(change["path"])
@@ -3706,6 +3711,10 @@ def prepare_turn_transaction(
             history_state = "ownership-superseded-receipt-only"
         elif before.get("exists") is None:
             history_state = "after-only-receipt"
+            if (change.get("observedWrite") and change.get("ownershipAttribution") == "after-only"
+                    and relative not in staged and after_data is not None
+                    and sha256_bytes(after_data) == after.get("sha256")):
+                observed_after.append((change, after_data))
         elif relative in staged:
             history_state = "staged-receipt-only"
         elif (change.get("ownershipAttribution") == "exact"
@@ -3732,6 +3741,13 @@ def prepare_turn_transaction(
     summary_record = build_change_summary(ctx, turn_id, stop_event, changes)
     description.reject_request_copy(summary_record, str(prompt.get("summary") or ""), changes, fallback_change_summary)
     description.require_report(ctx, turn_id, changes, patches, summary_record, stop_event)
+    # Preserve the verified result without claiming an unknown original was an empty file.
+    for change, data in observed_after:
+        git = [ctx.git_exe, "-C", str(ctx.history_root)]
+        oid = bridge.run_command(git + ["hash-object", "-w", "--stdin"], input_bytes=data).stdout.decode("ascii").strip()
+        ref = "refs/codex-p4-diff/observed/" + oid
+        bridge.run_command(git + ["update-ref", ref, oid])
+        change["observedAfterRef"] = ref
     if summary_record.get("descriptionVersion") == 1:
         summary_record["descriptionResultVersion"] = 1
         summary_record["descriptionResultPath"] = str(turn_root(ctx, turn_id) / description.RESULT_NAME)
@@ -3900,7 +3916,8 @@ def publish_turn_review(ctx: AuditContext, turn_id: str, transaction: dict[str, 
             data = None
             if item["before"]["exists"]:
                 name = sha256_bytes(path.encode("utf-8")) + ".bin"
-                data = io_path(turn_root(ctx, turn_id) / "before-blobs" / name).read_bytes()
+                folder = "observed-blobs" if item.get("observedBaseline") else "before-blobs"
+                data = io_path(turn_root(ctx, turn_id) / folder / name).read_bytes()
                 if sha256_bytes(data) != item["before"]["sha256"]:
                     raise AuditError("Invalid before snapshot")
             overrides[path] = data
@@ -4519,11 +4536,21 @@ def record_prompt(ctx: AuditContext, event: dict[str, Any]) -> str:
     return turn_id
 
 
-def prepare_tool(ctx: AuditContext, event: dict[str, Any], *, runtime=False) -> int:
+def prepare_tool(ctx: AuditContext, event: dict[str, Any], *, runtime=False, monitor=False) -> int:
     tool_name = str(event.get("tool_name") or "")
     if tool_name not in MUTATING_TOOLS:
         return 0
-    analysis = analyze_tool_paths(ctx, event)
+    try:
+        analysis = analyze_tool_paths(ctx, event)
+    except (ValueError, OSError, RecursionError):
+        if not monitor:
+            raise
+        analysis = ToolPathAnalysis([], ["write-target-unresolved"], mutating=True)
+    if monitor:
+        # These warnings describe the fallback parser. Failure of the actual
+        # tracker is recorded separately, including missing or incomplete logs.
+        analysis.warnings = [code for code in analysis.warnings if code not in {
+            "python-write-tracking-partial", "shell-dynamic-syntax-partial"}]
     event["_codexP4DiffWarnings"] = analysis.warnings
     paths = analysis.paths
     if not paths and not analysis.warnings and not runtime:
@@ -4616,11 +4643,15 @@ def prepare_tool(ctx: AuditContext, event: dict[str, Any], *, runtime=False) -> 
 
 
 def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
+    if observe.running(ctx, event):
+        return 0
     warnings: list[str] = []
     runtime = python_writes.close(ctx, event, warnings)
+    observed = observe.collect(sys.modules[__name__], ctx, event, warnings)
+    runtime = runtime or observed is not None
     # PostToolUse can contain the rewritten command. The call's claims already
     # include both the original static targets and files opened by Python.
-    paths: list[Path] = []
+    paths: list[Path] = list(observed or {})
     if not runtime:
         analysis = analyze_tool_paths(ctx, event)
         warnings.extend(analysis.warnings)
@@ -4635,6 +4666,14 @@ def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
             session = load_session(ctx)
             recover_pending_prompt_locked(ctx, event, session)
             turn_id = route_writer_turn(ctx, event, session)
+            if observed is not None and (event.get("_observerTurn", turn_id) != turn_id
+                    or session["turns"].get(turn_id, {}).get("status") != "active"
+                    or io_path(transaction_path(ctx, turn_id)).exists()):
+                warnings.append("observed-late-tool")
+                write_uncertainty_markers(ctx, turn_id, paths)
+                record_coverage_warnings(ctx, session, turn_id, event, warnings)
+                save_session(ctx, session)
+                return 0
             if runtime:
                 # Only release claims that still belong to this precise call.
                 registry, _ = read_ownership_registry(ctx)
@@ -4665,6 +4704,10 @@ def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
             discovered_paths: list[Path] = []
             for path in paths:
                 relative = relative_path(ctx, path)
+                if observed and path in observed and manifest_file_key(known, relative) is None:
+                    baseline, _ = observed[path]
+                    if baseline and relative not in claim.superseded_paths:
+                        known[relative] = dict(baseline, ownershipGeneration=claim.generations[relative])
                 if manifest_file_key(known, relative) is None:
                     discovered_after_execution = True
                     discovered_paths.append(path)
@@ -4684,6 +4727,12 @@ def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
                 entry_key = manifest_file_key(known, relative)
                 if entry_key is not None:
                     add_manifest_writer(known[entry_key], event.get("_codexP4DiffWriter"))
+                    if observed and path in observed:
+                        known[entry_key]["observedFinal"] = observed[path][1]
+                        if relative in event.get("_observedLatePaths", ()):
+                            known[entry_key]["observedConflict"] = True
+                    elif not observed and not runtime:
+                        known[entry_key].pop("observedFinal", None)
             if discovered_after_execution:
                 warnings.append("posttool-before-snapshot-unavailable")
             uncertain_relatives = set(claim.superseded_paths)
@@ -5024,6 +5073,8 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
             uncertain = has_foreign_uncertainty_since(
                 ctx, turn_id, relative, before_epoch
             )
+            if before.get("observedConflict") or ("observedFinal" in before and after.get("sha256") != before["observedFinal"]):
+                uncertain = True
             uncertainty_detected = uncertainty_detected or uncertain
             attribution_current = (
                 ownership_current.get(relative, True) and not uncertain and after_exact
@@ -5091,6 +5142,10 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
                 "_beforeData": before_data,
                 "_afterData": after_data,
             }
+            if before.get("observedBaseline"):
+                change["observedBaseline"] = True
+            if "observedFinal" in before:
+                change["observedWrite"] = True
             for which, side in (("before", before), ("after", after)):
                 if "sizeLimitBytes" in side:
                     change[which]["sizeLimitBytes"] = side["sizeLimitBytes"]
@@ -5144,7 +5199,12 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
 
 def finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
     try:
-        return _finalize_turn(ctx, event)
+        turn = normalize_turn_id(ctx, event, load_session(ctx))
+        observe.flush(sys.modules[__name__], ctx, turn, stopping=True)
+        result = _finalize_turn(ctx, event)
+        if result.get("status") in {"committed", "no-changes"}:
+            observe.release_base(sys.modules[__name__], ctx, turn)
+        return result
     except description.ReportRequired as exc:
         return exc.result
     except IndexLockBusy as exc:
@@ -5312,22 +5372,33 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             "不要把普通最终回复当提交描述。")
     if event_name == "PreToolUse":
         command = python_writes.python_command(event, ctx)
-        count = prepare_tool(ctx, event, runtime=bool(command))
+        monitor = observe.eligible(ctx, event)
+        count = prepare_tool(ctx, event, runtime=bool(command) or monitor, monitor=monitor)
         warnings = list(event.get("_codexP4DiffWarnings") or [])
+        updated = None
         if command and event.get("_codexP4DiffAuditTurnId"):
             try:
                 updated = python_writes.begin(ctx, event, command)
             except OSError:
                 command = False
-            else:
-                result = additional_context(event_name, "本次 Python 命令已启用写入前记录。"
-                                            + ("覆盖不完整：" + ", ".join(warnings) if warnings else ""))
-                result["hookSpecificOutput"].update(permissionDecision="allow",
-                                                    updatedInput={**event["tool_input"], "command": updated})
-                return result
-        if command is False and "python-write-tracking-partial" not in warnings:
+        if monitor and event.get("_codexP4DiffAuditTurnId"):
+            try:
+                updated = observe.begin(sys.modules[__name__], ctx, event,
+                                        updated or event["tool_input"]["command"])
+                event["_observing"] = True
+            except Exception:
+                warnings.append("observed-start-failed")
+                record_coverage_warnings(ctx, load_session(ctx), event["_codexP4DiffAuditTurnId"], event, warnings)
+        if command is False and not event.get("_observing") and "python-write-tracking-partial" not in warnings:
             warnings.append("python-write-tracking-partial")
             record_coverage_warnings(ctx, load_session(ctx), event["_codexP4DiffAuditTurnId"], event, warnings)
+        if updated:
+            msg = ("已启用本次工具及子进程的文件跟踪。" if event.get("_observing")
+                   else "本次 Python 命令已启用写入前记录。")
+            result = additional_context(event_name, msg + ("覆盖不完整：" + ", ".join(warnings) if warnings else ""))
+            result["hookSpecificOutput"].update(permissionDecision="allow",
+                                                updatedInput={**event["tool_input"], "command": updated})
+            return result
         if warnings:
             return additional_context(
                 event_name,

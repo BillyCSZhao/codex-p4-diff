@@ -15,6 +15,10 @@ description: 在 P4 工程对应的固定本地 Git 分支中记录所有 Codex 
 - 仓库不配置 remote，并用 `pre-push` 拒绝 push；不要发布到远程。
 - 从工程子目录启动时向上复用最近的插件 owned history；遇到更近的外来仓库或未知 `.git` 指针时停止，不穿透该边界。已知插件旧指针把所在目录确定为工程根，并沿用既有迁移规则。
 
+## Windows 实际写入跟踪
+
+对已有历史的工程运行 `python -X utf8 -B "<插件目录>/skills/codex-p4-diff/scripts/codex_p4_observe.py" --workspace "<工程根>" --status`。按工程选择启用时换成 `--enable`，停用时用 `--disable`。需要 VS 2022 x64 MSBuild Tracker 和可读 NTFS 日志。默认关闭。跟踪会在不加载用户配置的子 PowerShell 运行命令，临时日志可能包含参数和工程外路径。共享编辑器、后台进程、并发写入、基线或日志超限仍可能漏记。核对实际记录和警告，不承诺全覆盖。
+
 ## P4 边界
 
 本节只约束 codex-p4-diff 插件自身的 P4 调用，不是整个 Codex 会话的 P4 只读模式。插件之外的任务可在用户授权范围内执行 P4 操作，仍须遵守其他独立权限与审批要求；不得把任务授权扩展为允许本历史插件写入 P4。

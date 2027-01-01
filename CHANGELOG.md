@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.0 - 2027-01-01
+
+- Add opt-in Windows MSBuild tracking and NTFS file ID checks for PowerShell tool calls and child processes.
+- Preserve verified local originals in a bounded turn baseline. Check observed final hashes again before attributing changes. Recover completed calls when the host returns early.
+- Keep the original capture path when tracking cannot start. Report missing evidence and retain project-specific settings locally.
+
 ## 0.9.2 - 2027-01-01
 
 - Follow Python after chained PowerShell path assignments. Treat literal Python input as data and track the destination of supported .NET file copies.

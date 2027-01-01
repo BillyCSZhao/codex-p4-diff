@@ -49,6 +49,15 @@ WARNING_LABELS = {
     "shell-dynamic-syntax-partial": "动态脚本可能有未识别的写入",
     "python-write-tracking-partial": "无法完整跟踪本次 Python 脚本或其子进程的写入",
     "python-child-process-untracked": "已跟踪 Python 脚本本身，无法确认其启动的外部进程是否另有写入",
+    "observed-start-failed": "本次无法启动 Windows 文件跟踪，已保留原有记录方式",
+    "observed-journal-gap": "NTFS 日志中断，无法核对全部写入",
+    "observed-unconfirmed": "进程访问的文件缺少稳定的写入证据",
+    "observed-log-unavailable": "未取得完整的进程写入日志",
+    "observed-link-skipped": "已跳过链接目标",
+    "observed-log-limit": "写入日志超出单次跟踪上限",
+    "observed-late-tool": "写入到达时原回合已封存",
+    "observed-cleanup-pending": "临时跟踪文件仍在使用",
+    "observed-tool-incomplete": "仍有进程未返回完整写入日志",
     "shell-declared-path-invalid": "声明的输出路径无效",
     "apply-patch-outside-project": "补丁包含工程外的文件",
     "before-snapshot-unavailable": "未能保存写入前快照",
@@ -261,6 +270,7 @@ def save_result(ctx: Any, turn_id: str, record: dict[str, Any]) -> None:
         "reviewRefs": record.get("reviewRefs"),
         "files": [{**item, "ownershipAttribution": original.get("ownershipAttribution"),
                    **({"sizeLimitBytes": original["sizeLimitBytes"]} if "sizeLimitBytes" in original else {}),
+                   **({"observedAfterRef": original["observedAfterRef"]} if "observedAfterRef" in original else {}),
                    "historyState": original.get("historyState")}
                   for item, original in zip(diff_facts(record.get("files", [])),
                                             sorted(record.get("files", []), key=lambda item: item["path"]))],
@@ -336,6 +346,7 @@ def body_lines(record: dict[str, Any]) -> list[str]:
 def prepare(ctx: Any, turn_id: str) -> dict[str, Any]:
     import codex_p4_audit as audit
 
+    audit.observe.flush(audit, ctx, turn_id)
     with audit.project_lock(ctx.state_root, lock_name=".state.lock"):
         session = audit.load_session(ctx)
         state = session.get("turns", {}).get(turn_id, {})
