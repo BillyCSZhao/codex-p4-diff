@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.1 - 2027-01-01
+
+- Track direct Python writes after PowerShell copies a value from a variable assigned earlier in the same command. Preserve the original command and its environment.
+- Avoid false warnings from the exact report preparation and check commands for the current project, session and turn.
+- Distinguish unobserved child processes from a missing Python tracker. Keep coverage partial when child writes cannot be confirmed.
+
 ## 0.9.0 - 2027-01-01
 
 - Capture writes in supported Python commands before the file changes. Resolve common PowerShell destinations without executing script text. Keep explicit declarations as a fallback.
