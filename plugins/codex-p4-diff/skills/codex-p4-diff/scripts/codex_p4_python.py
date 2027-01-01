@@ -1,0 +1,203 @@
+"""Per-command Python write tracking. No global Python or shell configuration."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sys
+import threading
+
+from codex_p4_diff import io_path, ordinary_path
+
+_PYTHON = re.compile(r"""(?im)(?:^|[;|&])[ \t]*(?:&[ \t]*)?(?:["'](?:[^'"\n]*[\\/])?|(?:[^\s"';&|]*[\\/])?)(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?["']?[ \t]+([^\n]*)""")
+_KEY = "CODEX_P4_DIFF_PYTHON_CALL"
+
+
+def python_command(event):
+    if event.get("tool_name") not in {"Bash", "exec_command", "shell_command"}:
+        return None
+    inputs = event.get("tool_input") or {}
+    cmd = str(inputs.get("command") or inputs.get("cmd") or "")
+    match = _PYTHON.search(cmd)
+    if not match:
+        return None
+    shell = Path(str(inputs.get("shell") or "")).stem.lower()
+    ps = shell in ("powershell", "pwsh") or (os.name == "nt" and shell not in ("sh", "bash", "zsh"))
+    # Only a direct Python invocation or a single literal stdin pipeline.
+    # Never authorize a larger command containing a Python-looking substring.
+    lead = cmd[:match.start()].strip()
+    lead = re.sub(r"(?m)^#[^\n]*(?:\n|$)", "", lead).strip() if lead.startswith("#") else lead
+    if ps:
+        lead = re.sub(r"""(?i)\A(?:\s*\$[\w:]+\s*=\s*(?:'[^'\r\n]*'|"[^"$\x60\r\n]*"|\d+)\s*[\n;]\s*)+""", "", lead)
+    tail = cmd[match.end():].strip()
+    if ps and cmd[match.start()] == "|":
+        lead = re.sub(r"(?ms)^@'\r?\n.*?^'@\s*\Z", "", lead)
+    if not ps and tail:
+        heredoc = re.search(r"""<<\s*['"]?(\w+)['"]?\s*$""", match[1])
+        if heredoc and tail.splitlines()[-1] == heredoc[1] and heredoc[1] not in tail.splitlines()[:-1]:
+            tail = ""
+    args = re.sub(r"""'(?:[^']|'')*'|\x22[^\x22$\x60]*\x22""", "", match[1])
+    # Don't change commands with explicit approval parameters, interpreter
+    # isolation, custom startup settings, or an unknown host input shape.
+    if (not event.get("tool_use_id") or not event.get("turn_id")
+            or event.get("tool_name") != "Bash" or not inputs.get("command")
+            or set(inputs) - {"command", "shell", "workdir", "cwd", "timeout_ms", "timeout"}
+            or lead or tail or re.search(r"[;&|$\x60]", args)
+            or (shell and shell not in {"bash", "sh", "zsh", "pwsh", "powershell"})
+            or re.search(r"(?:^|\s)-[a-zA-Z]*[ISE](?:\s|$)", match[1])
+            or "PYTHONPATH" in cmd or _KEY in cmd or _KEY in os.environ
+            or (ps and re.search(r"(?im)^\s*(?:#requires|using\s|param\s*\()", cmd))):
+        return False
+    return cmd, ps
+
+
+def ticket(ctx, event):
+    identity = [ctx.session_id, event.get("turn_id"), event.get("agent_id"), event.get("tool_use_id")]
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
+    return io_path(ctx.state_root / "python-calls" / (key + ".json"))
+
+
+def begin(ctx, event, command):
+    import codex_p4_audit as audit
+
+    cmd, ps = command
+    path = ticket(ctx, event)
+    root = Path(__file__).resolve().parent / "python_trace"
+    if not (root / "sitecustomize.py").is_file() or os.pathsep in str(root):
+        raise OSError("Python 记录组件不可用")
+    data = dict(session=ctx.session_id, turn=event["_codexP4DiffAuditTurnId"],
+                writer=event["_codexP4DiffWriter"], call=event["tool_use_id"],
+                project=str(ctx.project_root), history=str(ctx.history_root), status="pending")
+    audit.atomic_write_json(path, data)
+    if ps:
+        prefix = ("$env:" + _KEY + "='" + str(path).replace("'", "''") + "'\n"
+                  "$env:PYTHONPATH='" + str(root).replace("'", "''") + "' + "
+                  "$(if ($env:PYTHONPATH) { [IO.Path]::PathSeparator.ToString() + $env:PYTHONPATH })\n")
+    else:
+        prefix = ("export " + _KEY + "=" + shlex.quote(str(path)) + "\n"
+                  "export PYTHONPATH=" + shlex.quote(str(root)) + '${PYTHONPATH:+":$PYTHONPATH"}\n')
+    return prefix + cmd
+
+
+def close(ctx, event, warnings):
+    if not event.get("tool_use_id") or event.get("tool_name") != "Bash":
+        return False
+    path = ticket(ctx, event)
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_bytes())
+        if data.get("status") != "started":
+            warnings.append("python-write-tracking-partial")
+        path.unlink()
+    except (OSError, ValueError):
+        warnings.append("python-write-tracking-partial")
+    return True
+
+
+def install(audit, ticket_path):
+    """Called from the interpreter that will perform the write, before user code."""
+    path = Path(ticket_path)
+    data = json.loads(path.read_bytes())
+    state = Path(ordinary_path(str(path.parent.parent)))
+    session = data["session"]
+    ctx = audit.AuditContext({}, Path(data["project"]), session, audit.bridge.HISTORY_BRANCH,
+                             Path(data["history"]), state,
+                             state / "sessions" / audit.bridge.sanitize_component(session, 80), "")
+    turn, writer, call = data["turn"], data["writer"], data["call"]
+    seen = set()
+    local = threading.local()
+    pid = os.getpid()
+
+    def partial():
+        if data["status"] != "partial" and path.is_file():
+            data["status"] = "partial"
+            try:
+                audit.atomic_write_json(path, data)
+            except OSError:
+                pass
+
+    def capture(target):
+        if isinstance(target, int):
+            partial()
+            return
+        target = Path(os.path.abspath(ordinary_path(os.fsdecode(target))))
+        if not target.is_relative_to(ctx.project_root):
+            return
+        rel = target.relative_to(ctx.project_root)
+        if (not rel.parts or ".git" in (p.casefold() for p in rel.parts)
+                or audit.is_ignored_path(ctx, target) or io_path(target).is_dir()):
+            return
+        if ((len(seen) >= 512 and target not in seen) or any(audit.path_is_link_like(p) for p in
+                (target, *target.parents) if p.is_relative_to(ctx.project_root))):
+            partial()
+            return
+        if not path.is_file():
+            return
+        try:
+            with audit.project_lock(state, lock_name=".state.lock", wait_seconds=audit.TOOL_LOCK_WAIT_SECONDS):
+                current = audit.load_session(ctx)
+                record = current["turns"].get(turn, {})
+                if (not path.is_file() or record.get("status") != "active"
+                        or record.get("closedForChildWrites") or io_path(audit.transaction_path(ctx, turn)).exists()):
+                    partial()
+                    return
+                claim = audit.claim_paths(ctx, current, turn, [target], writer=writer,
+                                          tool_use_id=call, tool_name="Python")
+                if target in seen:
+                    return
+                generation = claim.generations[audit.relative_path(ctx, target)]
+                audit.reserve_before_path_locked(ctx, turn, target, generation, writer=writer)
+                audit.save_session(ctx, current)
+            audit.capture_reserved_before_path(ctx, turn, target, generation)
+            seen.add(target)
+        except audit.OwnershipConflict:
+            raise
+        except Exception:
+            partial()
+            audit.write_uncertainty_markers(ctx, turn, [target])
+
+    def observe(event, args):
+        if event == "codex_p4_diff.ready" and args == (call,):
+            local.inside = True
+            try:
+                if data["status"] == "pending":
+                    data["status"] = "started"
+                    audit.atomic_write_json(path, data)
+            finally:
+                local.inside = False
+            return
+        if event not in {"open", "os.rename", "os.remove", "os.truncate", "os.link",
+                         "subprocess.Popen", "os.system", "os.spawn", "os.fork", "os.exec", "os.posix_spawn"}:
+            return
+        if getattr(local, "inside", False) or os.getpid() != pid:
+            return
+        local.inside = True
+        try:
+            if event == "open":
+                if not args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND):
+                    return
+                capture(args[0])
+            elif event in {"os.rename", "os.link"}:
+                if any(fd != -1 for fd in args[2:]) or os.path.isdir(args[0]):
+                    partial()
+                    return
+                if event == "os.rename":
+                    capture(args[0])
+                capture(args[1])
+            elif event == "os.truncate" or (event == "os.remove" and args[1] == -1):
+                capture(args[0])
+            else:
+                partial()
+        except audit.OwnershipConflict as exc:
+            raise PermissionError(str(exc)) from exc
+        except Exception:
+            partial()
+        finally:
+            local.inside = False
+
+    sys.addaudithook(observe)
+    sys.audit("codex_p4_diff.ready", call)

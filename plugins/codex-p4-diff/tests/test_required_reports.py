@@ -23,7 +23,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
             self.assertEqual(retry.get("decision"), "block")
             self.start_turn(self.ctx, "continuation", retry["reason"])
             self.report()
-            self.assertIn("accepted", self.hook(turn="continuation", stop_hook_active=True)["systemMessage"])
+            self.assertIn("已校验并采纳", self.hook(turn="continuation", stop_hook_active=True)["systemMessage"])
         note = self.receipt("HEAD")
         self.assertEqual(note["turnId"], "parent")
         self.assertIsNone(note["requestText"])
@@ -56,7 +56,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
         before = audit.before_manifest_path(self.ctx, "parent").read_bytes()
         result = self.hook()
         self.assertEqual(result["decision"], "block")
-        self.assertIn("missing", result["reason"])
+        self.assertIn("未提供功能报告", result["reason"])
         self.assertIn("change-description.json", result["reason"])
         self.assertEqual(self.git("rev-parse", "HEAD"), head)
         self.assertEqual((self.project / ".git/index").read_bytes(), index)
@@ -83,7 +83,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
         event["hook_event_name"] = "PostToolUse"
         audit.finish_tool(self.ctx, event)
         self.report()
-        self.assertIn("accepted", self.hook()["systemMessage"])
+        self.assertIn("已校验并采纳", self.hook()["systemMessage"])
         note = self.receipt("HEAD")
         self.assertEqual(note["auditCoverage"], "partial")
         files = {f["path"]: f for f in note["files"]}
@@ -117,7 +117,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
         metadata = {"turn_id": "continuation", "tool_name": "Write", "tool_input": {"file_path": str(path)}}
         self.assertFalse(audit.analyze_tool_paths(self.ctx, metadata).mutating)
         response = self.hook(turn="continuation", stop_hook_active=True)
-        self.assertIn("accepted", response["systemMessage"])
+        self.assertIn("已校验并采纳", response["systemMessage"])
         self.assertIn("description-result.json", response["systemMessage"])
         self.assertEqual(self.git("rev-list", "--count", f"{head}..HEAD").strip(), b"1")
         note = self.receipt("HEAD")
@@ -126,7 +126,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
         extra_record = next(f for f in note["files"] if f["path"] == "Extra.cpp")
         self.assertEqual(extra_record["writers"][0]["turnId"], "continuation")
         self.assertEqual(self.final_report()["completion"], "complete")
-        self.assertIn("accepted", self.hook(turn="continuation")["systemMessage"])
+        self.assertIn("已校验并采纳", self.hook(turn="continuation")["systemMessage"])
 
     def test_same_turn_continuation_keeps_request_and_allows_report_repair(self):
         self.write("A.cpp", "one\n")
@@ -136,7 +136,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
         self.assertEqual(prompt["requestText"], "增加机关名称标记并保留激光编辑")
         self.assertNotIn("requestUpdates", prompt)
         self.report()
-        self.assertIn("accepted", self.hook(stop_hook_active=True)["systemMessage"])
+        self.assertIn("已校验并采纳", self.hook(stop_hook_active=True)["systemMessage"])
 
     def test_continuation_user_reply_stays_in_the_original_logical_turn(self):
         self.write("A.cpp", "one\n")
@@ -149,7 +149,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
         prompt = json.loads(audit.prompt_record_path(self.ctx, "parent").read_text(encoding="utf-8"))
         self.assertEqual(prompt["requestUpdates"][0]["requestText"], "补充：人工交互还未测试")
         self.report()
-        self.assertIn("accepted", self.hook(turn="continuation")["systemMessage"])
+        self.assertIn("已校验并采纳", self.hook(turn="continuation")["systemMessage"])
 
     def test_normal_user_prompt_does_not_impersonate_report_continuation(self):
         self.write("A.cpp", "one\n")
@@ -171,7 +171,20 @@ class RequiredReportTest(DescriptionWorkflowBase):
         self.assertEqual(note["requestText"], "增加机关名称标记并保留激光编辑")
         self.assertIn("已关闭编辑器", note["requestUpdates"][0]["requestText"])
         self.assertNotIn("secret-update", json.dumps(note))
-        self.assertIn("Request-Update:", self.git("show", "-s", "--format=%B").decode("utf-8"))
+        self.assertIn("补充需求：已关闭编辑器", self.git("show", "-s", "--format=%B").decode("utf-8"))
+
+    def test_english_title_requires_a_chinese_repair_before_commit(self):
+        self.write("A.cpp", "one\n")
+        self.report("Fix scene marker selection")
+        prepared = audit.description.prepare(self.ctx, "parent")
+        self.assertFalse(prepared["reportReady"])
+        self.assertIn("用中文撰写", json.loads(Path(prepared["contextPath"]).read_text(encoding="utf8"))["notice"])
+        retry = self.hook()
+        self.assertEqual(retry["decision"], "block")
+        self.assertIn("用中文", retry["reason"])
+        self.report()
+        self.assertIn("已校验并采纳", self.hook()["systemMessage"])
+        self.assertEqual(self.git("log", "-1", "--format=%s").decode().strip(), "[Codex] 为机关名称标记增加选取能力")
 
     def test_stale_report_must_be_refreshed_from_new_template_before_commit(self):
         self.write("A.cpp", "one\n")
@@ -180,12 +193,12 @@ class RequiredReportTest(DescriptionWorkflowBase):
         self.write("A.cpp", "two\n")
         response = self.hook()
         self.assertEqual(response["decision"], "block")
-        self.assertIn("stale", response["reason"])
+        self.assertIn("已过期", response["reason"])
         self.assertEqual(path.read_bytes(), old)
         self.assertFalse(audit.description.prepare(self.ctx, "parent")["reportReady"])
         self.report()
         self.assertTrue(audit.description.prepare(self.ctx, "parent")["reportReady"])
-        self.assertIn("accepted", self.hook()["systemMessage"])
+        self.assertIn("已校验并采纳", self.hook()["systemMessage"])
 
     def test_retry_limit_leaves_explicit_factual_report_without_infinite_continuations(self):
         self.write("A.cpp", "one\n")
@@ -223,7 +236,7 @@ class RequiredReportTest(DescriptionWorkflowBase):
                 self.hook()
         transaction = json.loads(audit.transaction_path(self.ctx, "parent").read_text(encoding="utf-8"))
         self.assertEqual(transaction["phase"], "prepared")
-        self.assertIn("accepted", self.hook()["systemMessage"])
+        self.assertIn("已校验并采纳", self.hook()["systemMessage"])
         self.assertEqual(self.final_report()["completion"], "complete")
 
     def test_frozen_continuation_keeps_original_turn_and_does_not_reopen_for_repair(self):
@@ -255,8 +268,8 @@ class RequiredReportTest(DescriptionWorkflowBase):
         with mock.patch.object(audit, "has_foreign_uncertainty_since", return_value=True):
             response = self.hook()
         self.assertNotIn("decision", response)
-        self.assertIn("uncertain", response["systemMessage"])
-        self.assertNotIn("stale", response["systemMessage"])
+        self.assertIn("未采纳功能结论", response["systemMessage"])
+        self.assertNotIn("已过期", response["systemMessage"])
         self.assertIsNone(self.final_report()["description"])
         self.assertEqual(self.receipt("HEAD")["files"][0]["action"], "unknown")
         self.assertEqual(self.final_report()["goal"], "为机关名称标记增加选取能力")
@@ -264,6 +277,8 @@ class RequiredReportTest(DescriptionWorkflowBase):
         message = self.git("log", "-1", "--format=%B").decode("utf-8")
         self.assertTrue(message.startswith("[Codex] 目标 · 为机关名称标记增加选取能力\n"))
         self.assertIn("不能据此确认目标已实现", message)
+        self.assertIn("存在并发写入，归属待确认", message)
+        self.assertNotIn("concurrent-uncertainty-receipt-only", message)
         self.assertNotIn("范围检查断言通过", message)
 
     def test_bare_key_cannot_enter_goal_or_request_update(self):

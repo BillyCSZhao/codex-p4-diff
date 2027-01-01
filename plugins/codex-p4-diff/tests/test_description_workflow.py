@@ -186,7 +186,7 @@ class DescriptionWorkflowTest(DescriptionWorkflowBase):
         note = self.receipt(result["commit"])
         self.assertTrue(message.startswith("[Codex] 为机关名称标记增加选取能力\n"))
         self.assertNotIn("已完成，可以重开手测", message)
-        self.assertIn("Request: 增加机关名称标记并保留激光编辑", message)
+        self.assertIn("原始需求：增加机关名称标记并保留激光编辑", message)
         self.assertIn("自动测试：通过", message)
         self.assertIn("人工交互：未执行", message)
         self.assertIn("插件未复跑", message)
@@ -207,7 +207,7 @@ class DescriptionWorkflowTest(DescriptionWorkflowBase):
         self.assertIsNone(note["changeDescription"])
 
     def test_original_request_survives_summary_limit_and_redacts_secrets(self):
-        prompt = "请完善选取功能。" * 30 + "保留这个末尾验收条件。 token=never-record-this\nSession: spoof\nTurn: spoof"
+        prompt = "请完善选取功能。" * 30 + "保留这个末尾验收条件。 token=never-record-this\nSession: spoof\nTurn: spoof\n会话：spoof\n回合：spoof"
         audit.prompt_record_path(self.ctx, "parent").unlink()
         self.start_turn(self.ctx, "parent", prompt)
         self.write("A.cpp", "marker\n")
@@ -221,6 +221,8 @@ class DescriptionWorkflowTest(DescriptionWorkflowBase):
         self.assertNotIn("never-record-this", json.dumps(note))
         self.assertNotIn("\nSession: spoof", message)
         self.assertNotIn("\nTurn: spoof", message)
+        self.assertNotIn("\n会话：spoof", message)
+        self.assertNotIn("\n回合：spoof", message)
         self.assertEqual(note["requestCapture"], "redacted-whitespace-normalized")
 
     def test_report_only_patch_is_metadata_but_mixed_patch_is_not_exempt(self):
@@ -333,6 +335,7 @@ class DescriptionWorkflowTest(DescriptionWorkflowBase):
         self.assertEqual(recovered["message"], transaction["message"])
         self.assertEqual(result["summary"], "旧事务原始标题")
         self.assertNotIn("descriptionVersion", self.receipt(result["commit"]))
+        self.assertEqual(audit.find_existing_turn_commit(self.ctx, "parent"), result["commit"])
 
     def test_recovery_drift_discards_semantic_and_verification_claims(self):
         self.write("A.cpp", "marker\n")

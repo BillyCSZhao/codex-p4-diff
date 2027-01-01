@@ -59,6 +59,27 @@ def user_data_root() -> Path:
     return Path.home() / ".local" / "state"
 
 
+def io_path(path: Path, *, reserve: int = 0) -> Path:
+    """Use extended Windows paths for file I/O only, never as stored identities."""
+    if os.name != "nt":
+        return path
+    value = os.path.abspath(path)
+    # CreateDirectoryW needs room for a further component. Count UTF-16 units.
+    if (len(value.encode("utf-16-le", "surrogatepass")) // 2 + reserve < 248
+            or value.startswith(("\\\\?\\", "\\\\.\\"))):
+        return path
+    if value.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + value[2:])
+    return Path("\\\\?\\" + value)
+
+
+def ordinary_path(value: str) -> str:
+    """Keep extended Windows I/O prefixes out of logical paths and Git."""
+    if os.name == "nt" and value.startswith("\\\\?\\"):
+        return "\\\\" + value[8:] if value[:8].upper() == "\\\\?\\UNC\\" else value[4:]
+    return value
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -104,6 +125,13 @@ def run_command(
     check: bool = True,
 ) -> subprocess.CompletedProcess[bytes]:
     command = [str(item) for item in args]
+    if os.name == "nt" and Path(command[0]).name.lower() in {"git", "git.exe"}:
+        # Git for Windows handles extended-length conversion itself. Keep its
+        # index path in ordinary form, including UNC, and scope config to Git.
+        command[1:1] = ["-c", "core.longpaths=true"]
+        index = (env or {}).get("GIT_INDEX_FILE", "")
+        if index.startswith("\\\\?\\"):
+            env = {**env, "GIT_INDEX_FILE": ordinary_path(index)}
     try:
         completed = subprocess.run(
             command,
@@ -817,7 +845,7 @@ def ensure_history_repo(
     paths = storage_paths(context, project_root)
     history_root = paths["history"]
     state_root = paths["state"]
-    state_root.mkdir(parents=True, exist_ok=True)
+    io_path(state_root).mkdir(parents=True, exist_ok=True)
 
     pointer = history_root / ".git"
     if history_root != project_root.resolve():
@@ -880,7 +908,7 @@ def ensure_history_repo(
                 "commit",
                 "--allow-empty",
                 "-m",
-                "Initialize Codex local history",
+                "初始化 Codex 本地历史",
             ],
             env={
                 **os.environ,
@@ -1027,8 +1055,8 @@ def doctor_report(
         lock_path = history["historyRoot"] / ".git" / "index.lock"
         lock_exists = lock_path.exists()
         report["indexLock"] = {"path": str(lock_path), "exists": lock_exists,
-                               "ownerRecorded": (state_root / "index-lock-owner.json").is_file()}
-        report["pendingRecoveryCount"] = sum(1 for _ in (state_root / "recovery").glob("*.json"))
+                               "ownerRecorded": io_path(state_root / "index-lock-owner.json").is_file()}
+        report["pendingRecoveryCount"] = sum(1 for _ in io_path(state_root / "recovery").glob("*.json"))
         report["diagnosticLog"] = str(user_data_root() / "CodexP4Diff" / "Logs" / "hooks.jsonl")
         report["checks"].extend([
             {"name": "git-index-unlocked", "ok": not lock_exists,

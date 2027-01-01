@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 (unreleased)
+
+- Capture writes in supported Python commands before the file changes. Resolve common PowerShell destinations without executing script text. Keep explicit declarations as a fallback.
+- Handle long Windows paths for turn state, recovery, snapshots, review refs and Git indexing without changing system settings.
+- Require Chinese summaries and render new commit descriptions in Chinese. Preserve older transactions and machine-readable note fields.
+
 ## 0.8.1 - 2027-01-01
 
 - Allow scripts to declare literal output files in leading `# codex-p4-write` comments so they use the same before snapshots and ownership checks as direct edits.

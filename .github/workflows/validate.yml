@@ -30,6 +30,9 @@ jobs:
           plugins/codex-p4-diff/skills/codex-p4-diff/scripts/codex_p4_audit.py
           plugins/codex-p4-diff/skills/codex-p4-diff/scripts/codex_p4_description.py
           plugins/codex-p4-diff/skills/codex-p4-diff/scripts/codex_p4_review.py
+          plugins/codex-p4-diff/skills/codex-p4-diff/scripts/codex_p4_python.py
+          plugins/codex-p4-diff/skills/codex-p4-diff/scripts/codex_p4_powershell.py
+          plugins/codex-p4-diff/skills/codex-p4-diff/scripts/python_trace/sitecustomize.py
           plugins/codex-p4-diff/hooks/codex_p4_session.py
       - name: Unit tests
         run: python -m unittest discover -s tests -v
@@ -54,7 +57,7 @@ jobs:
           marketplace = json.loads((root / ".agents/plugins/marketplace.json").read_text(encoding="utf-8"))
           hooks = json.loads((root / "plugins/codex-p4-diff/hooks/hooks.json").read_text(encoding="utf-8"))
           assert manifest["name"] == marketplace["plugins"][0]["name"]
-          assert manifest["version"] == "0.8.1"
+          assert manifest["version"] == "0.9.0"
           assert set(hooks["hooks"]) == {
               "SessionStart",
               "UserPromptSubmit",

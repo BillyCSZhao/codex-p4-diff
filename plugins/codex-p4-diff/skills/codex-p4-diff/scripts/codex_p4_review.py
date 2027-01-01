@@ -75,18 +75,21 @@ def create_review_refs(
     }
     # Reuse the audit writer's isolated index. The temporary commit is unreferenced.
     snapshot, _ = commit_tree(
-        ctx, candidate, before_overrides, f"Prepare review baseline for {prefix}\n"
+        ctx, candidate, before_overrides, f"准备回合审阅基线 {prefix}\n"
     )
     before_tree = output("rev-parse", f"{snapshot}^{{tree}}")
 
-    def write_commit(tree: str, commit_parents: list[str], kind: str) -> str:
+    def write_commit(tree: str, commit_parents: list[str], kind: str, legacy=False) -> str:
         args = ["commit-tree", tree]
         for parent in commit_parents:
             args.extend(["-p", parent])
+        label = "修改前" if kind == "before" else "修改后"
+        message = (f"Codex review {kind}: {prefix}\n\nCandidate: {candidate}\n" if legacy else
+                   f"Codex 回合审阅（{label}）\n\n审阅路径：{prefix}\n对应提交：{candidate}\n")
         return git(
             *args,
             env=env,
-            input_bytes=f"Codex review {kind}: {prefix}\n\nCandidate: {candidate}\n".encode("utf-8"),
+            input_bytes=message.encode("utf-8"),
         ).stdout.decode("ascii").strip()
 
     before_commit = write_commit(before_tree, parents, "before")
@@ -98,6 +101,11 @@ def create_review_refs(
 
     expected = (before_commit, after_commit)
     current = (read_ref(before_ref), read_ref(after_ref))
+    if current != expected and all(current):
+        # A retry after upgrading must recognize the exact immutable legacy pair.
+        old = write_commit(before_tree, parents, "before", legacy=True)
+        if current == (old, write_commit(candidate_tree, [old], "after", legacy=True)):
+            before_commit, after_commit = expected = current
     if current != expected:
         if current != (None, None):
             raise bridge.CodexP4DiffError(f"Review refs already exist with different contents: {prefix}")

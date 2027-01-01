@@ -103,6 +103,23 @@ class DescriptionTest(unittest.TestCase):
             with self.subTest(title=title):
                 self.assert_fallback(self.run_report(changes, self.report(changes, title)), "invalid")
 
+    def test_each_narrative_field_requires_chinese_but_evidence_can_be_verbatim(self):
+        changes = [self.change("Slate/View.cpp")]
+        original = self.report(changes, "修复 Slate 列表滚动位置")
+        original["verification"] = [{"kind": "automated", "status": "passed",
+                                     "details": "滚动测试通过", "evidence": "python -m unittest test_scroll"}]
+        self.assertEqual(self.run_report(changes, original)["descriptionStatus"], "accepted")
+        for field in ("title", "why", "decisions", "limitations", "changes", "verification"):
+            with self.subTest(field=field):
+                report = copy.deepcopy(original)
+                if field in ("title", "why"):
+                    report[field] = "Keep the scroll position"
+                elif field in ("decisions", "limitations"):
+                    report[field].append("Preserve focus")
+                else:
+                    report[field][0]["description" if field == "changes" else "details"] = "Preserve focus"
+                self.assert_fallback(self.run_report(changes, report), "non-chinese")
+
     def assert_goal_only(self, result):
         self.assertEqual(result["descriptionStatus"], "uncertain")
         self.assertEqual(result["changeSummarySource"], "structured-goal")

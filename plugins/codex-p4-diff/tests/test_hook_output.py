@@ -83,6 +83,7 @@ class HookOutputTest(unittest.TestCase):
         self.assertIn("codex_p4_description.py", text)
         self.assertIn('--session "session-test" --turn "turn-test"', text)
         self.assertIn("commit-descriptions.md", text)
+        self.assertIn("用中文撰写", text)
         self.assertIn("reportPath", text)
         self.assertIn("构建、自动测试、人工验证分别", text)
         self.assertIn("重新 prepare", text)

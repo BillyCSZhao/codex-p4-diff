@@ -12,6 +12,12 @@ Codex P4 Diff records Codex changes as local Git history without modifying Perfo
 
 Recorded project history stays local. It has no remote and a `pre-push` hook blocks publication. This public repository distributes only the plugin source.
 
+## 0.9.0 (unreleased)
+
+- On hosts that support command rewrites, direct Python 3.10+ commands can record files before writing, renaming or removing them without listing paths in advance. PowerShell analysis also recognizes simple variables, interpolated strings, `Join-Path` and common `[IO.File]` writes.
+- Tracking covers up to 512 project paths per Python process. Isolated interpreters, complex commands, native extensions, child processes and external editors can evade observation. Detected gaps produce a coverage warning. For known outputs, use an optional leading `# codex-p4-write Project/Reports/result.json` line per file. Unrelated workspace changes are never swept into a turn.
+- Deep Windows paths work for prompt recovery, snapshots and Git archival. Git long-path support is scoped to plugin invocations. New commit titles and descriptions use Chinese. Original requests, technical evidence and existing commits retain their language.
+
 ## What's new in v0.8.1
 
 - Retrying a failed patch or resuming work after a long validation preserves the same writer's first snapshot unless another writer took over. If a P4 sync changed the starting point, the Git note's `reviewRefs` show the actual before and after versions.

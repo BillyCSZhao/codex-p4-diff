@@ -76,6 +76,8 @@ class ReviewRefsTest(unittest.TestCase):
             "deleted.txt": b"deleted contents\n",
         })
         before, after = refs["beforeRef"], refs["afterRef"]
+        self.assertIn("修改前", self.git("log", "-1", "--format=%s", before).decode("utf8"))
+        self.assertIn("修改后", self.git("log", "-1", "--format=%s", after).decode("utf8"))
         self.assertEqual(self.git("show", f"{before}:edit.txt"), b"actual before\n")
         self.assertEqual(self.git("show", f"{after}:edit.txt"), b"actual after\n")
         self.assertEqual(self.git("show", f"{before}:deleted.txt"), b"deleted contents\n")

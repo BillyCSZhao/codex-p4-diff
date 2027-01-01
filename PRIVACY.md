@@ -1,12 +1,14 @@
 # Privacy Policy
 
-Effective date: 2026-12-30
+Effective date: 2027-01-01
 
 Codex P4 Diff runs locally. It does not operate a hosted service, collect analytics, transmit telemetry, or send repository contents to BillyCSZhao.
 
 The plugin invokes locally installed `p4` and `git` programs. Perforce is restricted at runtime to the read-only `info`, `where`, `fstat`, `diff`, `opened`, and `print` commands. Any resulting network traffic is between the user's Perforce client and server. The plugin does not create, update, shelve, revert, or submit Perforce changelists.
 
 Installing or updating downloads plugin source from GitHub through Codex's marketplace mechanism; GitHub's privacy terms apply.
+
+For supported Python commands, PreToolUse adds a temporary startup module through the command's environment. It restores the Python search path on startup and observes file operations in that process. A local ticket in State links the call to its writer, session, turn, project, history location and startup status. It contains no script source. PostToolUse removes the ticket when it completes. An interrupted command may leave its ticket on disk. This does not install a global Python module or monitor unrelated processes.
 
 Local Git history is stored in `.git` at the P4 project root by default. For externally stored histories, a per-user JSON file under `~/.codex-p4-diff/locations/` records the project and history paths. The external directory holds `.git` and the working tree remains in the P4 project. Commits may contain source file content up to the configured size threshold. Commit messages and `refs/notes/codex-p4-diff` may contain local project paths, redacted change reports, reasons, decisions, executor-reported verification evidence, known limitations, writer identities, redacted prompt summaries, and the redacted current request (whitespace normalized, limited to 12,000 characters with truncation marked). They also include prompt and assistant-message SHA-256 values, report status and diff digest, text patches, file actions, before/after hashes and sizes, audit-coverage and recovery warnings, Perforce connection identifiers, depot paths, and revision metadata. The full assistant response and unrelated chat history are not copied into the Git note. Existing token/password/secret and Bearer redaction rules apply to report prose and requests; redaction is not a guarantee that all sensitive information will be recognized.
 

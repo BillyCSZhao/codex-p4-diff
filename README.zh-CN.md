@@ -12,6 +12,12 @@ Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不
 
 工程历史只保存在本地，不配置 remote，并通过 `pre-push` 阻止发布。公开仓库仅分发插件源码。
 
+## 0.9.0 本地验证版
+
+- 直接运行 Python 3.10 及以上版本的脚本时，支持改写命令的 Codex Hooks 会为这一次调用启用写入跟踪。常见文件写入、覆盖、改名和删除可在发生前保存快照，无需预先列出文件。PowerShell 支持简单变量、字符串插值、`Join-Path` 和常见的 `[IO.File]` 写入。
+- 每个 Python 进程最多跟踪 512 个工程内目标。隔离模式、复杂命令、原生扩展、子进程和外部编辑器可能漏记。遇到可检测的缺口会提示覆盖不完整。可在命令开头用 `# codex-p4-write Project/Reports/result.json` 逐行补充已知路径。插件不会把整个工程的其他改动归入当前回合。
+- 修复 Windows 深层目录下请求、快照和归档的长路径问题。长路径选项仅作用于插件调用的 Git。新提交的标题和说明使用中文，原始需求与技术证据保留原文，已有历史保持原样。
+
 ## v0.8.1 更新
 
 - 同一写入者重试失败的补丁、长时间验证后继续写入时，只要文件没有被其他写入者接管，就保留最早的快照。P4 同步导致起点变化时，可在 Git 收据的 `reviewRefs` 中查看真实前后版本。
@@ -170,7 +176,7 @@ Doctor 对 P4 只读，首次运行可能在本地初始化 Git。仅检查已�
 - 0.5.4 会把所有权状态迁移到 schema 8，只保留所属活跃回合写入前清单中的真实路径，并用可续期短租约和 epoch-scoped token 防止 registry 重建后的旧 token 复用；不再保留随历史路径增长的 generation 计数表。
 - 0.5.5 会复用并验证已有 owned marker 的 P4 client/server，并让首次多 client 歧义显示为可见告警；既有 P4 changelist 和历史 commit 不会被改写。
 - 回合结束没有 commit：确认该回合确实改了文件，并确认升级后已经重启 Codex、信任 Hooks、新建任务。
-- 新 commit 标题仍是聊天文案：确认版本为 `0.7.0` 或更新版本，重启 Codex、重新信任 Hooks 并新建任务；旧 commit 保持原样。新标题只列文件名时，检查 `Description-Status` 和专用报告，不应再从聊天首句提取。
+- 新提交标题仍是聊天文案时，请核实安装版本、重新信任 Hooks 并新建任务。若新标题只列文件名，请检查审计记录的 `descriptionStatus` 和本回合报告。旧提交保持原样。
 - `Unstaged` 为空：切换到最新 Git commit/branch 审阅；原生“上一轮”卡不是完整归档的保证。
 - 首次发现多个可映射 client：在预期工程根用 `--port` 和 `--client` 显式运行 Doctor，修正 P4 环境或 P4V workspace 选择后再新建任务。Hook 告警按 fail-open 处理，不阻断正常工具操作；歧义未解决时不会建立该任务的历史记录。
 - 已有 owned marker 无法验证：修复 marker 所绑定 client/server 的 P4 登录或映射，不要删除 marker，也不要把既有 history 改绑到另一 client。

@@ -1264,6 +1264,8 @@ class TurnCommitIntegrationTest(AuditTestCase):
             ).stdout
             self.assertIn("[Codex] 将问候语更新为第一版。", log)
             self.assertIn("[Codex] 将问候语调整为最终版本。", log)
+            self.assertIn("初始化 Codex 本地历史", log)
+            self.assertEqual(audit.find_existing_turn_commit(ctx, "turn-2"), second["commit"])
             message = subprocess.run(
                 [ctx.git_exe, "-C", str(ctx.history_root), "show", "-s", "--format=%B", str(second["commit"])],
                 check=True,
@@ -1271,13 +1273,14 @@ class TurnCommitIntegrationTest(AuditTestCase):
                 text=True,
             ).stdout
             self.assertIn("- 将问候语调整为最终版本。", message)
-            self.assertIn("Change-Summary-Source: structured-ai", message)
+            self.assertIn("摘要来源：本回合变更报告", message)
             self.assertIn("人工交互：未执行", message)
-            self.assertIn("Request: Refine greeting", message)
-            self.assertIn("Session: thread-123", message)
-            self.assertIn("Turn: turn-2", message)
-            self.assertIn("Recorded-At:", message)
-            self.assertIn("P4 mode: read-only", message)
+            self.assertIn("原始需求：Refine greeting", message)
+            self.assertIn("会话：thread-123", message)
+            self.assertIn("回合：turn-2", message)
+            self.assertIn("记录时间：", message)
+            self.assertIn("P4 访问方式：只读", message)
+            self.assertNotIn("structured-ai", message)
             note = subprocess.run(
                 [
                     ctx.git_exe,
@@ -1361,8 +1364,9 @@ class TurnCommitIntegrationTest(AuditTestCase):
                 text=True,
             ).stdout
             self.assertTrue(message.startswith('[Codex] 修改 A.cpp\n'))
-            self.assertIn('Change-Summary-Source: files', message)
-            self.assertIn('Request: 按你推荐的做吧', message)
+            self.assertIn('摘要来源：文件变动记录', message)
+            self.assertIn('原始需求：按你推荐的做吧', message)
+            self.assertIn('- 修改 Source/A.cpp', message)
             self.assertEqual(result['summary'], '修改 A.cpp')
             self.assertEqual(result['summarySource'], 'files')
             note = subprocess.run(
@@ -4325,7 +4329,8 @@ class RecoveryAndSafetyTest(AuditTestCase):
                         "turn_id": "turn-warning",
                     }
                 )
-            self.assertIn("partial", feedback["systemMessage"])
+            self.assertIn("审计覆盖不完整", feedback["systemMessage"])
+            self.assertIn("动态脚本可能有未识别的写入", feedback["systemMessage"])
 
     def test_project_lock_never_steals_an_active_old_mtime_lock(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
