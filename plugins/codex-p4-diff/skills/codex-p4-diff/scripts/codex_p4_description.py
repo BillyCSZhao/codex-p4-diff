@@ -48,6 +48,7 @@ WARNING_LABELS = {
     "shell-copy-move-target-unresolved": "无法确定复制或移动的目标",
     "shell-dynamic-syntax-partial": "动态脚本可能有未识别的写入",
     "python-write-tracking-partial": "无法完整跟踪本次 Python 脚本或其子进程的写入",
+    "python-child-process-untracked": "已跟踪 Python 脚本本身，无法确认其启动的外部进程是否另有写入",
     "shell-declared-path-invalid": "声明的输出路径无效",
     "apply-patch-outside-project": "补丁包含工程外的文件",
     "before-snapshot-unavailable": "未能保存写入前快照",

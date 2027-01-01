@@ -14,13 +14,40 @@ from codex_p4_diff import io_path, ordinary_path
 
 _PYTHON = re.compile(r"""(?im)(?:^|[;|&])[ \t]*(?:&[ \t]*)?(?:["'](?:[^'"\n]*[\\/])?|(?:[^\s"';&|]*[\\/])?)(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?["']?[ \t]+([^\n]*)""")
 _KEY = "CODEX_P4_DIFF_PYTHON_CALL"
+_PS_ASSIGNMENT = re.compile(
+    r"""\s*\$((?i:env:)?\w+)\s*=\s*(?:'[^'\r\n]*'|"[^"$\x60\r\n]*"|\d+|\$(\w+))[ \t]*[\r\n;]\s*"""
+)
 
 
-def python_command(event):
+def _skip_assignments(text):
+    # Only literal assignments and copies of variables bound earlier in this command.
+    known = set()
+    pos = 0
+    while match := _PS_ASSIGNMENT.match(text, pos):
+        if match[2] and match[2].casefold() not in known:
+            break
+        known.add(match[1].casefold())
+        pos = match.end()
+    return text[pos:]
+
+
+def report_command(ctx, turn_id, mode="prepare"):
+    script = Path(__file__).with_name("codex_p4_description.py")
+    return (f'python -X utf8 -B "{script}" {mode} --workspace "{ctx.project_root}" '
+            f'--session "{ctx.session_id}" --turn "{turn_id}"')
+
+
+def python_command(event, ctx=None):
     if event.get("tool_name") not in {"Bash", "exec_command", "shell_command"}:
         return None
     inputs = event.get("tool_input") or {}
     cmd = str(inputs.get("command") or inputs.get("cmd") or "")
+    # The exact report command only updates plugin State. Don't instrument its
+    # own read-only P4/Git subprocesses or exempt a larger command around it.
+    if (ctx is not None and event.get("turn_id") and "codex_p4_description.py" in cmd
+            and not re.search(r"[$\x60\r\n]", cmd)
+            and any(cmd == report_command(ctx, event["turn_id"], mode) for mode in ("prepare", "check"))):
+        return None
     match = _PYTHON.search(cmd)
     if not match:
         return None
@@ -31,10 +58,13 @@ def python_command(event):
     lead = cmd[:match.start()].strip()
     lead = re.sub(r"(?m)^#[^\n]*(?:\n|$)", "", lead).strip() if lead.startswith("#") else lead
     if ps:
-        lead = re.sub(r"""(?i)\A(?:\s*\$[\w:]+\s*=\s*(?:'[^'\r\n]*'|"[^"$\x60\r\n]*"|\d+)\s*[\n;]\s*)+""", "", lead)
+        lead = _skip_assignments(lead)
     tail = cmd[match.end():].strip()
     if ps and cmd[match.start()] == "|":
-        lead = re.sub(r"(?ms)^@'\r?\n.*?^'@\s*\Z", "", lead)
+        end = re.search(r"(?m)^'@", lead)
+        if not lead.startswith(("@'\n", "@'\r\n")) or not end:
+            return False
+        lead = lead[end.end():].strip()
     if not ps and tail:
         heredoc = re.search(r"""<<\s*['"]?(\w+)['"]?\s*$""", match[1])
         if heredoc and tail.splitlines()[-1] == heredoc[1] and heredoc[1] not in tail.splitlines()[:-1]:
@@ -90,7 +120,9 @@ def close(ctx, event, warnings):
         return False
     try:
         data = json.loads(path.read_bytes())
-        if data.get("status") != "started":
+        if data.get("status") == "child":
+            warnings.append("python-child-process-untracked")
+        elif data.get("status") != "started":
             warnings.append("python-write-tracking-partial")
         path.unlink()
     except (OSError, ValueError):
@@ -112,9 +144,9 @@ def install(audit, ticket_path):
     local = threading.local()
     pid = os.getpid()
 
-    def partial():
-        if data["status"] != "partial" and path.is_file():
-            data["status"] = "partial"
+    def partial(reason="partial"):
+        if data["status"] not in ("partial", reason) and path.is_file():
+            data["status"] = reason
             try:
                 audit.atomic_write_json(path, data)
             except OSError:
@@ -190,8 +222,10 @@ def install(audit, ticket_path):
                 capture(args[1])
             elif event == "os.truncate" or (event == "os.remove" and args[1] == -1):
                 capture(args[0])
-            else:
+            elif event == "os.remove":
                 partial()
+            else:
+                partial("child")
         except audit.OwnershipConflict as exc:
             raise PermissionError(str(exc)) from exc
         except Exception:

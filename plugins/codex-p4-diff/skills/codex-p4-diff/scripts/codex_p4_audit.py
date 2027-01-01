@@ -1916,7 +1916,7 @@ def analyze_tool_paths(ctx: AuditContext, event: dict[str, Any]) -> ToolPathAnal
             if path not in paths:
                 paths.append(path)
         warnings.extend(shell.warnings or [])
-        if python_writes.python_command(event) is False:
+        if python_writes.python_command(event, ctx) is False:
             warnings.append("python-write-tracking-partial")
         dynamic_markers = ("@\"", "@'", "@(", "$(", "${env:", "--%")
         if shell.mutating and any(marker in command for marker in dynamic_markers):
@@ -5282,8 +5282,7 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             if recovery.get("status") == "recovery-blocked-index-lock":
                 suffix = f"；{recovery['pendingCount']} 个历史回合待恢复，Git index 锁仍被占用，本次未重复重试"
         guide = Path(__file__).resolve().parent.parent / "references" / "commit-descriptions.md"
-        command = (f'python -X utf8 -B "{Path(__file__).with_name("codex_p4_description.py")}" prepare '
-                   f'--workspace "{ctx.project_root}" --session "{ctx.session_id}" --turn "{turn_id}"')
+        command = python_writes.report_command(ctx, turn_id)
         return additional_context(event_name,
             f"本回合将在有文件变化时自动提交本地 Git：{turn_id}{suffix}。"
             "常规 Python 脚本自动记录实际写入。外部程序等无法观察的输出可用命令开头的 # codex-p4-write 工程相对路径 补充。"
@@ -5293,7 +5292,7 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             "随后若继续改文件，重新 prepare 并更新报告；最后用相同参数运行 check，确认 reportReady=true。"
             "不要把普通最终回复当提交描述。")
     if event_name == "PreToolUse":
-        command = python_writes.python_command(event)
+        command = python_writes.python_command(event, ctx)
         count = prepare_tool(ctx, event, runtime=bool(command))
         warnings = list(event.get("_codexP4DiffWarnings") or [])
         if command and event.get("_codexP4DiffAuditTurnId"):

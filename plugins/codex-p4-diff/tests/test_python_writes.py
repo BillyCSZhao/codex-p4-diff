@@ -3,6 +3,7 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import unittest
 from unittest import mock
 
 from test_description_workflow import DescriptionWorkflowBase, audit, bridge
@@ -15,11 +16,13 @@ class PythonWritesTest(DescriptionWorkflowBase):
             pre = audit.handle_event(dict(event, hook_event_name="PreToolUse"))
         return event, pre["hookSpecificOutput"]
 
-    def run_script(self, code, *, error=False, partial=False):
+    def run_script(self, code, *, error=False, partial=False, preamble=""):
         source = self.project / "worker.py"
         source.write_text(code, encoding="utf8")
         if os.name == 'nt':
             command = "& '" + sys.executable.replace("'", "''") + "' -B worker.py"
+            if preamble:
+                command = preamble + "@'\n" + code + "\n'@ | & '" + sys.executable.replace("'", "''") + "' -X utf8 -B -"
             args = ["powershell.exe", "-NoProfile", "-Command"]
         else:
             command = shlex.quote(sys.executable) + " -B worker.py"
@@ -34,7 +37,7 @@ class PythonWritesTest(DescriptionWorkflowBase):
         post = {**event, "hook_event_name": "PostToolUse", "tool_input": pre["updatedInput"]}
         audit.finish_tool(self.ctx, post)
         self.assertEqual(bool(result.returncode), error, result.stderr)
-        self.assertEqual("python-write-tracking-partial" in post["_codexP4DiffWarnings"], partial)
+        self.assertEqual(post["_codexP4DiffWarnings"], ["python-child-process-untracked"] if partial else [])
         return result
 
     def test_runtime_before_and_git_with_no_declarations(self):
@@ -124,4 +127,48 @@ Path('../outside').write_bytes(b'out')
         self.run_script("import subprocess, sys; subprocess.run([sys.executable, '-c', 'pass'], check=True)",
                         partial=True)
         codes = {w["code"] for w in audit.coverage_warnings(self.ctx, 'parent')}
-        self.assertIn("python-write-tracking-partial", codes)
+        self.assertIn("python-child-process-untracked", codes)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows PowerShell")
+    def test_powershell_bound_environment_variable_and_python_copy(self):
+        (self.project / "binary").write_bytes(b"original")
+        self.run_script("""import os, shutil, subprocess, sys
+from pathlib import Path
+assert os.environ["P4CLIENT"] == "test_client"
+subprocess.run([sys.executable, "-c", "pass"], check=True, capture_output=True)
+p=Path("script-output")
+p.write_bytes(b"updated")
+shutil.copyfile(p, "binary")
+""", preamble="$ErrorActionPreference='Continue';$c='test_client';$env:P4CLIENT=$C;", partial=True)
+        files = audit.load_before_manifest(self.ctx, 'parent')['files']
+        self.assertEqual(set(files), {'binary', 'script-output'})
+        self.assertEqual(files['binary']['sha256'], audit.sha256_bytes(b'original'))
+        self.report()
+        result = self.finalize(self.ctx, 'parent')
+        note = self.receipt(result["commit"])
+        self.assertEqual(note["auditCoverage"], "partial")
+        self.assertEqual({w["code"] for w in note["coverageWarnings"]}, {"python-child-process-untracked"})
+        self.assertTrue(all(f["ownershipAttribution"] == "exact" for f in note["files"]))
+        self.assertEqual(self.git("show", "HEAD:binary"), b"updated")
+        self.assertEqual(self.git("show", "HEAD:script-output"), b"updated")
+
+    def test_assignment_prefix_does_not_allow_other_commands(self):
+        for prefix in ("$env:P4CLIENT=$unknown;", "$x='a';$env:P4CLIENT=$(echo $x);",
+                       "$x='a';echo other;", "@'\nfirst\n'@\necho other;"):
+            event = dict(tool_name='Bash', turn_id='parent', tool_use_id='test',
+                         tool_input={'command':prefix+"@'\npass\n'@|python -", 'shell':'pwsh'})
+            self.assertIs(audit.python_writes.python_command(event, self.ctx), False, prefix)
+
+    def test_only_exact_current_turn_report_commands_are_exempt(self):
+        for mode in ("prepare", "check"):
+            cmd = audit.python_writes.report_command(self.ctx, "parent", mode)
+            event = dict(tool_name="Bash", tool_use_id=mode, turn_id="parent",
+                         tool_input=dict(command=cmd))
+            with mock.patch.object(audit, "resolve_context", return_value=self.ctx):
+                self.assertIsNone(audit.handle_event(dict(event, hook_event_name="PreToolUse")))
+            self.assertEqual(audit.finish_tool(self.ctx, event), 0)
+            self.assertEqual(event["_codexP4DiffWarnings"], [])
+            for other in (cmd + "; python worker.py", cmd.replace("parent", "other"),
+                          cmd.replace("codex_p4_description.py", "replacement.py")):
+                event["tool_input"]["command"] = other
+                self.assertIsNotNone(audit.python_writes.python_command(event, self.ctx))
