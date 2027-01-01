@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[English](README.md) | 当前公开版本：[v0.8.1](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.8.1)
+[English](README.md) | 当前公开版本：[v0.9.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.9.0)
 
 Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不修改 Perforce：
 
@@ -12,7 +12,7 @@ Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不
 
 工程历史只保存在本地，不配置 remote，并通过 `pre-push` 阻止发布。公开仓库仅分发插件源码。
 
-## 0.9.0 本地验证版
+## v0.9.0 更新
 
 - 直接运行 Python 3.10 及以上版本的脚本时，支持改写命令的 Codex Hooks 会为这一次调用启用写入跟踪。常见文件写入、覆盖、改名和删除可在发生前保存快照，无需预先列出文件。PowerShell 支持简单变量、字符串插值、`Join-Path` 和常见的 `[IO.File]` 写入。
 - 每个 Python 进程最多跟踪 512 个工程内目标。隔离模式、复杂命令、原生扩展、子进程和外部编辑器可能漏记。遇到可检测的缺口会提示覆盖不完整。可在命令开头用 `# codex-p4-write Project/Reports/result.json` 逐行补充已知路径。插件不会把整个工程的其他改动归入当前回合。
@@ -68,7 +68,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.8.1`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
+确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.9.0`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
 
 安装后重启 Codex，信任插件 Hooks，在 P4 工程目录中创建新任务。已经打开的旧任务不会热加载新版 Hook。
 
@@ -82,7 +82,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-如果 `plugin add` 提示已经安装，或者版本仍低于 `0.8.1`，只重装公开 marketplace 下的这个插件：
+如果 `plugin add` 提示已经安装，或者版本仍低于 `0.9.0`，只重装公开 marketplace 下的这个插件：
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -94,7 +94,7 @@ codex plugin list --json
 
 可直接发给其他 Codex 会话的更新提示词：
 
-> 请将 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版（v0.8.1 或更高）。先核对安装来源和版本，仅刷新该市场。若固定在旧标签，确认来源后将该市场切到同仓库 main，必要时仅重装这个公开插件。保留个人开发版、其他插件、所有本地 Git 历史、State 和外置路径配置，避免双份 Hooks 同时启用。核对更新后的实际版本。对已有 P4 工程用 initialize=False 运行 Doctor，报告历史路径和 Hooks 信任状态。提醒我重启 Codex、审阅并信任 Hooks，再新建任务。
+> 请将 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版（v0.9.0 或更高）。先等正在写文件的回合结束，核对来源和版本，仅刷新该市场。若固定在旧标签，确认来源后将该市场切到同仓库 main，必要时仅重装这个公开插件。保留个人开发版、其他插件、所有本地 Git 历史、State 和外置路径配置，避免双份 Hooks 同时启用。核对更新后的实际版本。对已有 P4 工程用 initialize=False 运行 Doctor，报告历史路径和 Hooks 信任状态。提醒我重启 Codex、审阅并信任 8 个 Hooks，再新建任务。
 
 ## 自动记录规则
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.0 (unreleased)
+## 0.9.0 - 2027-01-01
 
 - Capture writes in supported Python commands before the file changes. Resolve common PowerShell destinations without executing script text. Keep explicit declarations as a fallback.
 - Handle long Windows paths for turn state, recovery, snapshots, review refs and Git indexing without changing system settings.

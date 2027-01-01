@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[简体中文](README.zh-CN.md) | Current release: [v0.8.1](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.8.1)
+[简体中文](README.zh-CN.md) | Current release: [v0.9.0](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.9.0)
 
 Codex P4 Diff records Codex changes as local Git history without modifying Perforce:
 
@@ -12,7 +12,7 @@ Codex P4 Diff records Codex changes as local Git history without modifying Perfo
 
 Recorded project history stays local. It has no remote and a `pre-push` hook blocks publication. This public repository distributes only the plugin source.
 
-## 0.9.0 (unreleased)
+## What's new in v0.9.0
 
 - On hosts that support command rewrites, direct Python 3.10+ commands can record files before writing, renaming or removing them without listing paths in advance. PowerShell analysis also recognizes simple variables, interpolated strings, `Join-Path` and common `[IO.File]` writes.
 - Tracking covers up to 512 project paths per Python process. Isolated interpreters, complex commands, native extensions, child processes and external editors can evade observation. Detected gaps produce a coverage warning. For known outputs, use an optional leading `# codex-p4-write Project/Reports/result.json` line per file. Unrelated workspace changes are never swept into a turn.
@@ -68,7 +68,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.8.1`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
+Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.9.0`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
 
 Restart Codex, approve the plugin Hooks, open the P4 project, and create a new task. Existing tasks do not hot-load new Hook definitions.
 
@@ -151,7 +151,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that the installed version is `0.8.1`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
+Confirm that the installed version is `0.9.0`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -163,7 +163,7 @@ Restart Codex, approve the updated Hooks, and create a new task. Do not remove a
 
 Copyable update request for another Codex task:
 
-> Update codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to the latest release (v0.8.1 or newer). Verify the source and installed version first. Refresh only this marketplace. If pinned to an old tag, verify the source and switch it to main in the same repository. Reinstall only this public plugin if needed. Preserve personal copies, other plugins, local Git history, State and external mappings. Avoid enabling duplicate hooks. Verify the installed version and use Doctor with initialize=False for my existing P4 history. Report the history path and hook trust status. Remind me to restart Codex, review and trust the hooks and start a new task.
+> Update codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to the latest release (v0.9.0 or newer). Wait for active writes to finish and verify the source and installed version. Refresh only this marketplace. If pinned to an old tag, verify the source and switch it to main in the same repository. Reinstall only this public plugin if needed. Preserve personal copies, other plugins, local Git history, State and external mappings. Avoid enabling duplicate hooks. Verify the installed version and use Doctor with initialize=False for my existing P4 history. Report the history path and hook trust status. Remind me to restart Codex, review and trust all eight hooks and start a new task.
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
