@@ -14,6 +14,40 @@ class RequiredReportTest(DescriptionWorkflowBase):
     def final_report(self):
         return json.loads((audit.turn_root(self.ctx, "parent") / audit.description.RESULT_NAME).read_text(encoding="utf-8"))
 
+    def test_hooks_enabled_mid_turn_preserve_expired_claim_and_request_report(self):
+        self.ctx = self.make_context(Path(self.temp.name) / "state", self.project, "resumed")
+        self.write("Panel.cpp", "first edit\n")
+        with mock.patch.object(audit.time, "time", return_value=audit.time.time() + 3600):
+            self.write("Validation.md", "second edit\n")
+            retry = self.hook()
+            self.assertEqual(retry.get("decision"), "block")
+            self.start_turn(self.ctx, "continuation", retry["reason"])
+            self.report()
+            self.assertIn("accepted", self.hook(turn="continuation", stop_hook_active=True)["systemMessage"])
+        note = self.receipt("HEAD")
+        self.assertEqual(note["turnId"], "parent")
+        self.assertIsNone(note["requestText"])
+        self.assertEqual(note["requestCapture"], "missing")
+        self.assertIn("unregistered-writer-turn", [w["code"] for w in note["coverageWarnings"]])
+        for path in ("Panel.cpp", "Validation.md"):
+            self.assertEqual(self.git("show", f"HEAD:{path}"), (self.project / path).read_bytes())
+
+    def test_mid_turn_activation_recovers_on_next_prompt_if_stop_was_missed(self):
+        self.ctx = self.make_context(Path(self.temp.name) / "state", self.project, "resumed")
+        late = self.project / "Late.cpp"
+        late.write_bytes(b"already written\n")
+        audit.finish_tool(self.ctx, {"hook_event_name": "PostToolUse", "turn_id": "parent",
+                                     "tool_name": "Write", "tool_input": {"file_path": str(late)}})
+        self.assertIsNone(audit.load_session(self.ctx)["activeTurnId"])
+        self.write("Panel.cpp", "first edit\n")
+        with mock.patch.object(bridge, "readonly_fstat", return_value=None):
+            self.start_turn(self.ctx, "next")
+        note = self.receipt("HEAD")
+        self.assertEqual(note["turnId"], "parent")
+        self.assertEqual({f["path"]: f["historyState"] for f in note["files"]},
+                         {"Late.cpp": "after-only-receipt", "Panel.cpp": "first-touch"})
+        self.assertEqual(audit.load_session(self.ctx)["activeTurnId"], "next")
+
     def test_missing_report_blocks_without_committing_or_sealing_the_turn(self):
         self.write("Source/Panel.cpp", "marker\n")
         self.write("Source/Child.cpp", "child\n", child=True)
@@ -32,6 +66,37 @@ class RequiredReportTest(DescriptionWorkflowBase):
         self.assertEqual(state["status"], "active")
         self.assertFalse(state["closedForChildWrites"])
         self.assertFalse(audit.recovery_marker_path(self.ctx, self.ctx.session_id, "parent").exists())
+
+    def test_dynamic_script_declares_literal_outputs_before_it_runs(self):
+        folder = self.project / "Project/Saved/Reports"
+        folder.mkdir(parents=True)
+        previous = folder / "index.html"
+        previous.write_bytes(b"old")
+        cmd = ("# codex-p4-write Project/Saved/Reports/index.html\n"
+               "# codex-p4-write Project/Saved/Reports/对照 表.csv\n"
+               "@'\n# codex-p4-write injected.txt\nprint('<td>')\n'@ | python -")
+        event = {"turn_id": "parent", "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                 "tool_input": {"shell": "pwsh", "command": cmd, "workdir": str(folder)}}
+        self.assertEqual(audit.prepare_tool(self.ctx, event), 2)
+        previous.write_bytes(b"new")
+        (folder / "对照 表.csv").write_bytes(b"rows")
+        event["hook_event_name"] = "PostToolUse"
+        audit.finish_tool(self.ctx, event)
+        self.report()
+        self.assertIn("accepted", self.hook()["systemMessage"])
+        note = self.receipt("HEAD")
+        self.assertEqual(note["auditCoverage"], "partial")
+        files = {f["path"]: f for f in note["files"]}
+        self.assertEqual(len(files), 2)
+        self.assertEqual(files["Project/Saved/Reports/index.html"]["before"]["sha256"], audit.sha256_bytes(b"old"))
+        self.assertEqual(self.git("show", "HEAD:Project/Saved/Reports/对照 表.csv"), b"rows")
+
+    def test_invalid_script_outputs_do_not_mask_normal_shell_writes(self):
+        cmd = "".join(f"# codex-p4-write {p}\n" for p in
+                      ("../outside.txt", "dir/.git/config", "Project/*.csv", ".git/HEAD", "/abs", "C:/outside"))
+        analysis = audit.analyze_shell_command(self.ctx, cmd + "Set-Content -Path good.txt -Value ok", self.project)
+        self.assertEqual(analysis.paths, [self.project / "good.txt"])
+        self.assertIn("shell-declared-path-invalid", analysis.warnings)
 
     def test_new_physical_turn_continues_original_changes_request_and_single_commit(self):
         self.write("A.cpp", "one\n")

@@ -2,6 +2,8 @@
 
 ## 0.8.1 (unreleased)
 
+- Allow scripts to declare literal output files in leading `# codex-p4-write` comments so they use the same before snapshots and ownership checks as direct edits.
+- Recover a live turn when hooks start after the prompt. Keep file claims across long pauses, request the missing report at Stop and recover an interrupted turn on the next prompt. Preserve the warning about missing earlier events and keep unconfirmed child writes separate.
 - Keep the original snapshot when the same writer retries a rejected patch without a completion event. Late notifications cannot release the replacement patch. Other writers still respect active claims.
 - Record the final file even if a P4 sync changed the starting content since the previous Git commit. Store exact before and after versions under separate local review refs when the baselines differ.
 - Report branch changes, review-only files and receipt-only files separately. Preserve existing staged files and refuse to attribute a path that another turn took over.

@@ -489,6 +489,12 @@ def route_writer_turn(
     writer = writers.get(writer_turn)
     active = str(session.get("activeTurnId") or "")
     turns = session.setdefault("turns", {})
+    if agent_id and event.get("turn_id") and turns.get(active, {}).get("auditRole") == "unregistered-writer":
+        # A tentative turn is not proof of parentage. The writer itself may
+        # only be identified as a child at SubagentStop.
+        if writer_turn == active:
+            session["activeTurnId"] = None
+        active = ""
     if writer is None and agent_id and writer_turn and writer_turn != active:
         writer = {
             "agentId": agent_id,
@@ -545,6 +551,19 @@ def route_writer_turn(
                 "status": "active", "startedAt": utc_now(), "auditRole": "unregistered-writer",
             }
             event.setdefault("_codexP4DiffWarnings", []).append("unregistered-writer-turn")
+        # Hooks can start after the prompt, even with a late Post. Wait for a
+        # live Pre before enabling lease renewal, Stop repair and recovery.
+        turn = turns.get(audit_turn, {})
+        if (not active and writer_turn == audit_turn and not agent_id
+                and event.get("hook_event_name") == "PreToolUse"
+                and session.get("status") == "active"
+                and turn.get("auditRole") == "unregistered-writer"
+                and turn.get("status") == "active" and not turn.get("closedForChildWrites")
+                and audit_turn not in session.get("pendingRecoveryTurnIds", [])
+                and not transaction_path(ctx, audit_turn).exists()
+                and not deferred_after_record_path(ctx, audit_turn).exists()
+                and not recovery_marker_path(ctx, ctx.session_id, audit_turn).exists()):
+            session["activeTurnId"] = audit_turn
     event["_codexP4DiffAuditTurnId"] = audit_turn
     return audit_turn
 
@@ -1704,6 +1723,23 @@ def mutating_segment_analysis(
     return ShellAnalysis(paths, mutating=mutating, warnings=warnings)
 
 
+def declared_shell_output(ctx: AuditContext, value: str) -> Path | None:
+    """Accept one literal project-relative file, never a glob or linked directory."""
+    relative = Path(value.replace("\\", "/"))
+    if (not relative.parts or relative.anchor or value.endswith(("/", "\\"))
+            or any(c in value for c in ':*?\x00')
+            or any(part.casefold() in {"..", ".git"} or part.endswith((" ", ".")) for part in relative.parts)):
+        return None
+    path = ctx.project_root
+    for part in relative.parts:
+        path = path / part
+        if path_is_link_like(path):
+            return None
+    if is_ignored_path(ctx, path) or (path.exists() and not path.is_file()):
+        return None
+    return path
+
+
 def analyze_shell_command(
     ctx: AuditContext, command: str, cwd: Path, dialect: str = "powershell"
 ) -> ShellAnalysis:
@@ -1719,6 +1755,22 @@ def analyze_shell_command(
     paths: list[Path] = []
     warnings: list[str] = []
     mutating = False
+    # Only leading comments are declarations. A script body can contain the same text.
+    for line in command.lstrip().splitlines() if "# codex-p4-write" in command else ():
+        line = line.strip()
+        if not line.startswith("#"):
+            break
+        if not line.startswith("# codex-p4-write "):
+            continue
+        mutating = True
+        if len(paths) >= MAX_EXPANDED_SHELL_PATHS:
+            warnings.append("shell-path-limit")
+            break
+        path = declared_shell_output(ctx, line.removeprefix("# codex-p4-write ").strip())
+        if path is None:
+            warnings.append("shell-declared-path-invalid")
+        elif path not in paths:
+            paths.append(path)
     for segment in shell_command_segments(tokens, dialect):
         current = mutating_segment_analysis(ctx, segment, variables, cwd, dialect)
         mutating = mutating or current.mutating
@@ -4826,7 +4878,7 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
             )
         prompt = read_json_if_exists(
             prompt_record_path(ctx, turn_id),
-            {"summary": "Codex file changes", "sha256": None},
+            {"summary": "Codex file changes", "sha256": None, "requestCapture": "missing"},
         )
         ownership_generations = renew_turn_ownership(ctx, turn_id)
         manifest = load_before_manifest(ctx, turn_id)
@@ -5188,6 +5240,7 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
                    f'--workspace "{ctx.project_root}" --session "{ctx.session_id}" --turn "{turn_id}"')
         return additional_context(event_name,
             f"本回合将在有文件变化时自动提交本地 Git：{turn_id}{suffix}。"
+            "用脚本动态写入项目文件前，在同一条命令最开头逐行声明每个预期输出，例如 # codex-p4-write Project/Reports/result.json（工程相对路径，不加引号）。"
             f"最终写入和子任务结束后、最终回复前，阅读 {guide}，执行 {command}，"
             "读取输出的差异上下文并填写 reportPath（使用本次 context.template 的 sessionId/turnId/diffDigest，不能沿用旧 digest）。"
             "标题用一句话写明本次改动的目标和行为变化，不能只列文件名或数量。原始需求另存，构建、自动测试、人工验证分别填写结果和证据。"

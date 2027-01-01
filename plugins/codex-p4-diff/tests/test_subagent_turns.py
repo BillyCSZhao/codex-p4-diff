@@ -419,8 +419,25 @@ class SubagentTurnTest(AuditTestCase):
             event = self.event(project / "unknown.cpp", "unknown-turn")
             audit.prepare_tool(ctx, event)
             self.assertIn("unregistered-writer-turn", event["_codexP4DiffWarnings"])
+            self.assertEqual(audit.load_session(ctx)["activeTurnId"], "parent")
             self.assertNotIn("unknown.cpp", audit.load_before_manifest(ctx, "parent")["files"])
             self.assertIn("unknown.cpp", audit.load_before_manifest(ctx, "unknown-turn")["files"])
+
+    def test_late_agent_identity_releases_tentative_turn_without_adopting_other_children(self):
+        with tempfile.TemporaryDirectory() as temp:
+            project = (Path(temp) / "project").resolve()
+            project.mkdir()
+            ctx = self.make_context(Path(temp) / "state", project)
+            self.write(ctx, project / "child.cpp", "child\n", "unknown")
+            self.lifecycle(ctx, "other", "agent-2")
+            session = audit.load_session(ctx)
+            self.assertEqual(session["activeTurnId"], "unknown")
+            self.assertIsNone(session["writerTurns"]["other"]["parentTurnId"])
+            self.assertEqual(self.lifecycle(ctx, "unknown", "agent-1", stopping=True)["status"], "committed")
+            self.assertIsNone(audit.load_session(ctx)["activeTurnId"])
+            self.write(ctx, project / "main.cpp", "main\n", "main")
+            self.assertEqual(audit.load_session(ctx)["activeTurnId"], "main")
+            self.assertNotIn("child.cpp", audit.load_before_manifest(ctx, "main")["files"])
 
 
     def test_session_end_recovers_detached_child_when_subagent_stop_is_missing(self):

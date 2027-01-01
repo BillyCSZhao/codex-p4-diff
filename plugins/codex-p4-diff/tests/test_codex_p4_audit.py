@@ -3038,7 +3038,9 @@ class RecoveryAndSafetyTest(AuditTestCase):
                 self.assertEqual(audit.prepare_tool(second, second_event), 1)
                 elapsed = audit.time.monotonic() - started
                 release.set()
-                thread.join(timeout=5)
+                # Only PreToolUse is timed. Wait for real Git to close its
+                # files before TemporaryDirectory removes the test repository.
+                thread.join(timeout=30)
             self.assertFalse(thread.is_alive())
             self.assertLess(elapsed, 1.0)
             self.assertEqual(results[0]["status"], "committed")
