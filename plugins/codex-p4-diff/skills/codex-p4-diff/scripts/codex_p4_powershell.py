@@ -13,7 +13,7 @@ _TOKEN = re.compile(
 _FILE = re.compile(r"\[(?:System\.)?IO\.File\]::(?:WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines))", re.I)
 _WRITERS = {"set-content", "add-content", "clear-content", "out-file"}
 _VAR = re.compile(r"\$\w+")
-_SAFE = re.compile(r"[\w .:/\\()-]{1,4096}")
+_SAFE = re.compile(r"[\w .:/\\()+-]{1,4096}")
 
 
 def _statements(command):

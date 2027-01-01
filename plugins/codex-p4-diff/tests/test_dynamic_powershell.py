@@ -42,6 +42,9 @@ class PowerShellWritesTest(unittest.TestCase):
         self.assertEqual(self.targets(cmd), ["results/a.log", "other"])
 
     def test_unknowns_do_not_reuse_previous_target(self):
+        self.assertEqual(self.targets("$d='v1+personal'; Add-Content (Join-Path $d 'log') body"), ["v1+personal/log"])
+        self.assertEqual(self.targets("Add-Content $unknown body"), [])
+        self.assertEqual(self.targets("Set-Content -Encoding utf8 $unknown body"), [])
         for rhs in ("Get-Content source", "$missing", "'part' + $unknown", "Join-Path $env:TEMP 'a'"):
             cmd = f"$p='old'; $p={rhs}; [IO.File]::WriteAllText($p, 'data')"
             self.assertEqual(expand_writes(cmd, ROOT), cmd)

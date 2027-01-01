@@ -1275,6 +1275,7 @@ def positional_shell_argument_specs(
     variables: dict[str, str],
     value_flags: set[str] | None = None,
     switch_flags: set[str] | None = None,
+    *, first_is_target: bool = False,
 ) -> tuple[list[tuple[str, bool]], list[str]]:
     values: list[tuple[str, bool]] = []
     warnings: list[str] = []
@@ -1314,6 +1315,10 @@ def positional_shell_argument_specs(
         resolved, end = shell_argument_value(segment, index, variables)
         if resolved is not None:
             values.append((resolved, token.quoted))
+        elif first_is_target and not values:
+            # A later argument can be the file contents, never promote it to a path.
+            warnings.append("shell-write-target-unresolved")
+            break
         index = max(index + 1, end + 1)
     return values, warnings
 
@@ -1588,12 +1593,14 @@ def mutating_segment_analysis(
         if native_invocation:
             positional_switch_flags |= {"--", "-r", "-f", "-rf", "-fr", "-a", "-v", "-p"}
         named_paths = named_shell_argument_items(tail, path_flags, variables)
+        content_writer = command in {"set-content", "add-content", "clear-content", "out-file"}
         positional_items, positional_warnings = positional_shell_argument_specs(
             segment,
             command_index,
             variables,
             positional_value_flags,
             positional_switch_flags,
+            first_is_target=content_writer and not named_paths,
         )
         warnings.extend(positional_warnings)
         positionals = [value for value, _ in positional_items]
@@ -1601,7 +1608,7 @@ def mutating_segment_analysis(
             (value, dialect == "posix" and quoted) for value, quoted in positional_items
         ]
 
-        if command in {"set-content", "add-content", "clear-content", "out-file"}:
+        if content_writer:
             specs = [
                 (value, flag in {"-literalpath", "-filepath"}) for flag, value in named_paths
             ]
