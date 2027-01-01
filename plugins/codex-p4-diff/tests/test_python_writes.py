@@ -10,6 +10,108 @@ from test_description_workflow import DescriptionWorkflowBase, audit, bridge
 
 
 class PythonWritesTest(DescriptionWorkflowBase):
+    def test_bound_path_prefix_with_literal_python(self):
+        prefix = "$w='root';$s=\"$w/data\";$b=\"$S/out\";"
+        body = "@'\nprint('a > fake' if 5 > 3 else 'b >> ghost')\n'@|python -B -"
+        ev = dict(tool_name="Bash", tool_use_id="test", turn_id="parent",
+                  tool_input={"command": prefix + body, "shell": "pwsh"})
+        self.assertTrue(audit.python_writes.python_command(ev, self.ctx))
+        if os.name == "nt":
+            ev["tool_input"].pop("shell")
+            ev["tool_input"]["command"] = "# codex-p4-write real\n" + prefix + body
+            analysis = audit.analyze_tool_paths(self.ctx, ev)
+            self.assertEqual(analysis.paths, [self.project / "real"])
+            self.assertFalse(analysis.warnings)
+        for value in ("$unknown/file", "$(echo ab)", "$env:USER", "$w:other", "$w" + chr(96) + "n"):
+            ev["tool_input"] = {"shell": "pwsh", "command": prefix + '$x="' + value + '";' + body}
+            self.assertIs(audit.python_writes.python_command(ev, self.ctx), False)
+        for name in ("pythonpath", "codex_p4_diff_python_call"):
+            ev["tool_input"]["command"] = prefix + '$env:' + name + '="$w/data";' + body
+            self.assertIs(audit.python_writes.python_command(ev, self.ctx), False)
+
+    def test_action_build_tracks_outputs_before_child_but_still_warns(self):
+        (self.project / "out dir").mkdir()
+        (self.project / "out dir" / "module.dll").write_bytes(b"original")
+        self.run_script("""import json, subprocess, sys
+from pathlib import Path
+d=Path("out dir").resolve()
+outputs=[str(d/x) for x in ("module.dll","module.pdb","item.obj")]
+actions=d/"compile.actions.json"
+actions.write_text(json.dumps({"Actions":[{"ProducedItems":outputs+[
+    str(d.parent.parent/"outside"),str(d/".."/"wrong"),str(d/".git"/"config"),"relative"]}]}))
+args=["UnrealBuildTool.exe","-Mode=Execute","-Actions="+str(actions),"-Log="+str(d/"compile.log")]
+sys.audit("subprocess.Popen",None,subprocess.list2cmdline(args),None,None)
+subprocess.run([sys.executable,"-I","-S","-c",
+    "from pathlib import Path; [Path('out dir', n).write_bytes(b'linked') for n in ('module.dll','item.obj','compile.log')]"],check=True)
+""", partial=True)
+        files = audit.load_before_manifest(self.ctx, "parent")["files"]
+        self.assertEqual(set(files), {"out dir/" + n for n in ("module.dll", "module.pdb", "item.obj",
+                         "compile.actions.json", "compile.log", "compile.json", "compile.uba")})
+        self.assertEqual(files["out dir/module.dll"]["sha256"], audit.sha256_bytes(b"original"))
+        self.report()
+        note = self.receipt(self.finalize(self.ctx, "parent")["commit"])
+        self.assertEqual(len(note["files"]), 4)
+        self.assertEqual(note["auditCoverage"], "partial")
+        self.assertEqual(self.git("show", "HEAD:out dir/module.dll"), b"linked")
+
+    def test_editor_dll_and_size_only_receipt_have_distinct_proof(self):
+        env = {k:v for k,v in os.environ.items() if k != "CODEX_P4_DIFF_MAX_BLOB_BYTES"}
+        for patch in (mock.patch.object(os, "environ", env),
+                      mock.patch.object(audit, "MAX_CAPTURE_BYTES", 8 * 1024 * 1024)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        large = b"\0" * (8 * 1024 * 1024 + 1)
+        self.write("setting.ini", "enabled")
+        for name in ("editor.dll", "debug.pdb"):
+            target = self.project / name
+            audit.record_before_path(self.ctx, "parent", target)
+            target.write_bytes(large)
+        with mock.patch.object(os, "environ", {"CODEX_P4_DIFF_MAX_BLOB_BYTES": str(8 * 1024 * 1024)}):
+            self.assertFalse(audit.snapshot_metadata(self.project / "editor.dll")["captured"])
+        self.report()
+        result = self.finalize(self.ctx, "parent")
+        note = self.receipt(result["commit"])
+        self.assertEqual(note["descriptionStatus"], "accepted")
+        self.assertEqual(result["sizeLimitedFiles"], ["debug.pdb"])
+        self.assertIn("debug.pdb", audit.description.feedback(result))
+        self.assertIn("debug.pdb超过归档大小上限", self.git("log", "-1", "--format=%B").decode())
+        self.assertEqual(self.git("show", "HEAD:editor.dll"), large)
+        self.assertNotIn(b"debug.pdb", self.git("ls-tree", "--name-only", "HEAD"))
+
+    def test_missing_before_blob_is_not_excused_by_after_size(self):
+        path = self.project / "asset.bin"
+        path.write_bytes(b"old")
+        with mock.patch.object(audit, "MAX_CAPTURE_BYTES", 4):
+            audit.record_before_path(self.ctx, "parent", path)
+            path.write_bytes(b"large")
+            self.report()
+            before = audit.load_before_manifest(self.ctx, "parent")["files"]["asset.bin"]
+            Path(before["snapshotPath"]).unlink()
+            result = self.finalize(self.ctx, "parent")
+            self.assertEqual(result["descriptionStatus"], "uncertain")
+            self.assertFalse(result["sizeLimitedFiles"])
+
+    def test_build_hints_are_bounded_and_do_not_claim_other_commands(self):
+        f = self.project / "action.json"
+        log = self.project / "run.log"
+        log.write_bytes(b"log")
+        args = ["UnrealBuildTool.exe", "-Mode=Execute", "-Actions=" + str(f), "-Log=" + str(log)]
+        def outputs(argv):
+            return set(audit.python_writes.ubt_outputs(audit, self.ctx, None, argv))
+        for data in (b"invalid", b'{"Actions":[]}' + b' ' * 1048576):
+            f.write_bytes(data)
+            self.assertFalse(outputs(args))
+        f.write_bytes(b'{"Actions":[]}')
+        self.assertFalse(outputs(["other.exe", *args[1:]]))
+        self.assertFalse(outputs([args[0], "-Mode=Build", *args[2:]]))
+        if os.name == "nt":
+            import time
+            stamp = time.strftime("%Y.%m.%d-%H.%M.%S", time.gmtime(log.stat().st_ctime_ns // 1_000_000_000))
+            backup = self.project / ("run-backup-" + stamp + ".log")
+            self.assertIn(backup, outputs(args))
+            backup.touch()
+            self.assertNotIn(backup, outputs(args))
+
     def call(self, command, name="run"):
         event = dict(tool_name="Bash", tool_input=dict(command=command), tool_use_id=name, turn_id="parent")
         with mock.patch.object(audit, "resolve_context", return_value=self.ctx):

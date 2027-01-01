@@ -1086,7 +1086,7 @@ def shell_redirection_targets(tokens: list[ShellToken]) -> list[ShellToken]:
         if conditional_depth:
             continue
         candidate = tokens[index + 1]
-        if candidate.value.startswith("&"):
+        if candidate.operator or candidate.value.startswith("&"):
             continue
         targets.append(candidate)
     return targets
@@ -1748,8 +1748,9 @@ def declared_shell_output(ctx: AuditContext, value: str) -> Path | None:
 def analyze_shell_command(
     ctx: AuditContext, command: str, cwd: Path, dialect: str = "powershell"
 ) -> ShellAnalysis:
+    warnings: list[str] = []
     if dialect == "powershell":
-        command = expand_writes(command, cwd)
+        command = expand_writes(command, cwd, warnings)
     tokens = shell_tokens(command, dialect)
     variables = shell_variable_values(tokens, dialect)
     array_assignment = dialect == "powershell" and any(
@@ -1760,8 +1761,7 @@ def analyze_shell_command(
         for segment in shell_command_segments(tokens, dialect)
     )
     paths: list[Path] = []
-    warnings: list[str] = []
-    mutating = False
+    mutating = bool(warnings)
     # Only leading comments are declarations. A script body can contain the same text.
     for line in command.lstrip().splitlines() if "# codex-p4-write" in command else ():
         line = line.strip()
@@ -1905,7 +1905,7 @@ def analyze_tool_paths(ctx: AuditContext, event: dict[str, Any]) -> ToolPathAnal
         elif shell_name in {"bash", "sh", "zsh"}:
             dialect = "posix"
         elif os.name == "nt" and re.search(
-                r'''(?im)(?:^|[\s=|(])(?:@["']\r?\n|Join-Path\b|\[(?:System\.)?IO\.File\]::)''', command):
+                r'''(?im)(?:^|[\s=|(;])(?:@["']\r?\n|Join-Path\b|\[(?:System\.)?IO\.File\]::)''', command):
             # Some Windows hosts label native PowerShell executions as Bash.
             dialect = "powershell"
         else:
@@ -1916,10 +1916,11 @@ def analyze_tool_paths(ctx: AuditContext, event: dict[str, Any]) -> ToolPathAnal
             if path not in paths:
                 paths.append(path)
         warnings.extend(shell.warnings or [])
-        if python_writes.python_command(event, ctx) is False:
+        tracked_python = python_writes.python_command(event, ctx)
+        if tracked_python is False:
             warnings.append("python-write-tracking-partial")
         dynamic_markers = ("@\"", "@'", "@(", "$(", "${env:", "--%")
-        if shell.mutating and any(marker in command for marker in dynamic_markers):
+        if shell.mutating and not tracked_python and any(marker in command for marker in dynamic_markers):
             warnings.append("shell-dynamic-syntax-partial")
         if not shell.mutating and dialect == "powershell" and re.search(
                 r"(?im)^\s*\[(?:system\.)?io\.file\]::(?:write|append)", command):
@@ -1956,7 +1957,11 @@ def snapshot_metadata(path: Path, capture_path: Path | None = None) -> dict[str,
             "snapshotPath": None,
         }
     size = path.stat().st_size
-    if size <= MAX_CAPTURE_BYTES:
+    limit = MAX_CAPTURE_BYTES
+    # Capture deployed editor DLLs without expanding the limit for debug symbols or assets.
+    if path.suffix.lower() == ".dll" and "CODEX_P4_DIFF_MAX_BLOB_BYTES" not in os.environ:
+        limit = 64 * 1024 * 1024
+    if size <= limit:
         data = path.read_bytes()
         binary = is_probably_binary(data)
         if capture_path is not None:
@@ -1977,6 +1982,7 @@ def snapshot_metadata(path: Path, capture_path: Path | None = None) -> dict[str,
         "sha256": sha256_file(path),
         "binary": True,
         "captured": False,
+        "sizeLimitBytes": limit,
         "snapshotPath": None,
     }
 
@@ -3703,6 +3709,13 @@ def prepare_turn_transaction(
         elif relative in staged:
             history_state = "staged-receipt-only"
         elif (change.get("ownershipAttribution") == "exact"
+              and any("sizeLimitBytes" in side for side in (before, after))
+              and all(not side["exists"] or data is not None or
+                      (side.get("captured") is False and side["size"] > side.get("sizeLimitBytes", side["size"]))
+                      for side, data in ((before, before_data), (after, after_data)))):
+            change["sizeLimitBytes"] = next(side["sizeLimitBytes"] for side in (before, after)
+                                            if "sizeLimitBytes" in side)
+        elif (change.get("ownershipAttribution") == "exact"
               and before.get("captured") and after.get("captured")
               and (not before["exists"] or before_data is not None)
               and (not after["exists"] or after_data is not None)):
@@ -3994,6 +4007,8 @@ def resume_turn_transaction(
     summary["reviewFiles"] = (len(transaction["updateEntries"]) - summary["archivedFiles"]
                               if record.get("reviewRefs") else 0)
     summary["receiptOnlyFiles"] = len(record["files"]) - summary["archivedFiles"] - summary["reviewFiles"]
+    summary["sizeLimitedFiles"] = [f["path"] for f in record["files"]
+                                   if f.get("historyState") == "receipt-only" and "sizeLimitBytes" in f]
     return candidate, str(transaction["auditNotesRef"]), summary
 
 
@@ -4794,6 +4809,7 @@ def finish_committed_turn(
         "archivedFiles": summary_record.get("archivedFiles", 0),
         "reviewFiles": summary_record.get("reviewFiles", 0),
         "receiptOnlyFiles": summary_record.get("receiptOnlyFiles", 0),
+        "sizeLimitedFiles": summary_record.get("sizeLimitedFiles", []),
         "summary": summary_record["changeSummary"],
         "summarySource": summary_record["changeSummarySource"],
         "descriptionStatus": summary_record.get("descriptionStatus"),
@@ -5075,6 +5091,9 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
                 "_beforeData": before_data,
                 "_afterData": after_data,
             }
+            for which, side in (("before", before), ("after", after)):
+                if "sizeLimitBytes" in side:
+                    change[which]["sizeLimitBytes"] = side["sizeLimitBytes"]
             changes.append(change)
 
         if deferred_after_unavailable:

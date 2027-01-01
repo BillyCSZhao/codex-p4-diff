@@ -9,22 +9,24 @@ import re
 import shlex
 import sys
 import threading
+import time
 
 from codex_p4_diff import io_path, ordinary_path
 
 _PYTHON = re.compile(r"""(?im)(?:^|[;|&])[ \t]*(?:&[ \t]*)?(?:["'](?:[^'"\n]*[\\/])?|(?:[^\s"';&|]*[\\/])?)(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?["']?[ \t]+([^\n]*)""")
 _KEY = "CODEX_P4_DIFF_PYTHON_CALL"
 _PS_ASSIGNMENT = re.compile(
-    r"""\s*\$((?i:env:)?\w+)\s*=\s*(?:'[^'\r\n]*'|"[^"$\x60\r\n]*"|\d+|\$(\w+))[ \t]*[\r\n;]\s*"""
+    r"""\s*\$((?i:env:)?\w+)\s*=\s*(?:'[^'\r\n]*'|"((?:[^"$\x60\r\n]|\$\w+(?![\w:]))*)"|\d+|\$(\w+))[ \t]*[\r\n;]\s*"""
 )
 
 
 def _skip_assignments(text):
-    # Only literal assignments and copies of variables bound earlier in this command.
+    # Interpolation is safe only for simple names bound earlier in this command.
     known = set()
     pos = 0
     while match := _PS_ASSIGNMENT.match(text, pos):
-        if match[2] and match[2].casefold() not in known:
+        names = [match[3]] if match[3] else re.findall(r"\$(\w+)", match[2] or "")
+        if any(name.casefold() not in known for name in names):
             break
         known.add(match[1].casefold())
         pos = match.end()
@@ -70,6 +72,7 @@ def python_command(event, ctx=None):
         if heredoc and tail.splitlines()[-1] == heredoc[1] and heredoc[1] not in tail.splitlines()[:-1]:
             tail = ""
     args = re.sub(r"""'(?:[^']|'')*'|\x22[^\x22$\x60]*\x22""", "", match[1])
+    env_check = cmd.upper() if ps else cmd
     # Don't change commands with explicit approval parameters, interpreter
     # isolation, custom startup settings, or an unknown host input shape.
     if (not event.get("tool_use_id") or not event.get("turn_id")
@@ -78,7 +81,7 @@ def python_command(event, ctx=None):
             or lead or tail or re.search(r"[;&|$\x60]", args)
             or (shell and shell not in {"bash", "sh", "zsh", "pwsh", "powershell"})
             or re.search(r"(?:^|\s)-[a-zA-Z]*[ISE](?:\s|$)", match[1])
-            or "PYTHONPATH" in cmd or _KEY in cmd or _KEY in os.environ
+            or "PYTHONPATH" in env_check or _KEY in env_check or _KEY in os.environ
             or (ps and re.search(r"(?im)^\s*(?:#requires|using\s|param\s*\()", cmd))):
         return False
     return cmd, ps
@@ -128,6 +131,65 @@ def close(ctx, event, warnings):
     except (OSError, ValueError):
         warnings.append("python-write-tracking-partial")
     return True
+
+
+def ubt_outputs(audit, ctx, executable, args):
+    """Read explicit project outputs before a direct UBT action build. No tree scan."""
+    def checked(value):
+        if isinstance(value, str):
+            path = Path(ordinary_path(value))
+            if path.is_relative_to(ctx.project_root):
+                return audit.declared_shell_output(ctx, path.relative_to(ctx.project_root).as_posix())
+
+    try:
+        # Windows passes a list2cmdline string and often no separate executable.
+        if isinstance(args, str):
+            if "unrealbuildtool" not in args.lower():
+                return
+            args = [a.strip('"') for a in shlex.split(args, posix=False)]
+        if not args or any(Path(os.fsdecode(x)).name.lower() not in {"unrealbuildtool.exe", "unrealbuildtool"}
+                           for x in (executable or args[0], args[0])):
+            return
+        opts = {k.lower(): v for k, _, v in (os.fsdecode(a).partition("=") for a in args[1:])}
+        source = checked(opts.get("-actions"))
+        if opts.get("-mode", "").lower() != "execute" or not source or source.suffix.lower() != ".json":
+            return
+        with io_path(source).open("rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            return
+        actions = json.loads(raw)["Actions"]
+        if not isinstance(actions, list):
+            return
+        log = checked(opts.get("-log"))
+        if log and log.suffix.lower() == ".log":
+            for suffix in (".log", ".json", ".uba"):
+                if target := checked(str(log.with_suffix(suffix))):
+                    yield target
+            if os.name == "nt" and io_path(log).is_file():
+                # EpicGames.Core Log.BackupLogFile uses the previous log's UTC creation second.
+                stat = io_path(log).stat()
+                created = getattr(stat, "st_birthtime_ns", stat.st_ctime_ns) // 1_000_000_000
+                for offset in range(16):
+                    stamp = time.strftime("%Y.%m.%d-%H.%M.%S", time.gmtime(created + offset))
+                    backup = log.with_name(f"{log.stem}-backup-{stamp}{log.suffix}")
+                    if not io_path(backup).exists():
+                        if target := checked(str(backup)):
+                            yield target
+                        break
+        count = 0
+        for action in actions:
+            items = action.get("ProducedItems") if isinstance(action, dict) else None
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                count += 1
+                if count > 512:
+                    return
+                if target := checked(item):
+                    yield target
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return
 
 
 def install(audit, ticket_path):
@@ -226,6 +288,9 @@ def install(audit, ticket_path):
                 partial()
             else:
                 partial("child")
+                if event == "subprocess.Popen":
+                    for target in ubt_outputs(audit, ctx, *args[:2]):
+                        capture(target)
         except audit.OwnershipConflict as exc:
             raise PermissionError(str(exc)) from exc
         except Exception:

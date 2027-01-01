@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[English](README.md) | 当前公开版本：[v0.9.1](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.9.1)
+[English](README.md) | 当前公开版本：[v0.9.2](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.9.2)
 
 Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不修改 Perforce：
 
@@ -11,6 +11,13 @@ Codex P4 Diff 在 P4 工程根建立一个仅供本地审阅的 Git 历史，不
 - P4 只允许只读查询，不创建、修改或提交 changelist。
 
 工程历史只保存在本地，不配置 remote，并通过 `pre-push` 阻止发布。公开仓库仅分发插件源码。
+
+## v0.9.2 更新
+
+- 支持用前面已赋值的 PowerShell 变量拼接多级路径后运行 Python。识别 .NET 文件复制的目标，避免把 Python 字符串里的比较符当成重定向。
+- Python 直接启动 UnrealBuildTool 的 Execute 模式时，读取工程内不超过 1 MiB 的动作清单，跟踪列出的产物、日志及常用伴生文件。其他子进程写入仍可能漏记。
+- DLL 默认归档上限提高到 64 MiB。其他文件沿用 8 MiB。大小超限会单独提示，文件归属和前后哈希均已核实时可保留执行者填写的说明。
+- 更新后重新审阅并信任 8 个 Hooks。请单独运行插件给出的报告命令，避免与其他命令拼接。
 
 ## v0.9.1 更新
 
@@ -74,7 +81,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.9.1`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
+确认 `codex-p4-diff@billycszhao-plugins` 的版本为 `0.9.2`。如果 Windows PowerShell 执行策略阻止 `codex.ps1`，把命令中的 `codex` 改成 `codex.cmd`。
 
 安装后重启 Codex，信任插件 Hooks，在 P4 工程目录中创建新任务。已经打开的旧任务不会热加载新版 Hook。
 
@@ -88,7 +95,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-如果 `plugin add` 提示已经安装，或者版本仍低于 `0.9.1`，只重装公开 marketplace 下的这个插件：
+如果 `plugin add` 提示已经安装，或者版本仍低于 `0.9.2`，只重装公开 marketplace 下的这个插件：
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -100,7 +107,7 @@ codex plugin list --json
 
 可直接发给其他 Codex 会话的更新提示词：
 
-> 请将 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版（v0.9.1 或更高）。先等正在写文件的回合结束，核对来源和版本，仅刷新该市场。若固定在旧标签，确认来源后将该市场切到同仓库 main，必要时仅重装这个公开插件。保留个人开发版、其他插件、所有本地 Git 历史、State 和外置路径配置，避免双份 Hooks 同时启用。核对更新后的实际版本。对已有 P4 工程用 initialize=False 运行 Doctor，报告历史路径和 Hooks 信任状态。提醒我重启 Codex、审阅并信任 8 个 Hooks，再新建任务。
+> 请将 codex-p4-diff@billycszhao-plugins 从 https://github.com/BillyCSZhao/codex-p4-diff 更新到最新正式版（v0.9.2 或更高）。先等正在写文件的回合结束，核对来源和版本，仅刷新该市场。若固定在旧标签，确认来源后将该市场切到同仓库 main，必要时仅重装这个公开插件。保留个人开发版、其他插件、所有本地 Git 历史、State 和外置路径配置，避免双份 Hooks 同时启用。核对更新后的实际版本。对已有 P4 工程用 initialize=False 运行 Doctor，报告历史路径和 Hooks 信任状态。提醒我重启 Codex、审阅并信任 8 个 Hooks，再新建任务。
 
 ## 自动记录规则
 
@@ -120,7 +127,7 @@ commit 标题格式为 `[Codex] <实际行为变化>`。最终写入和子任务
 
 新回合的 `requestText` 保存脱敏并归一化空白后的原始请求，最多 12,000 字符，`requestCapture` 明确标记截断，另保留原始 prompt SHA-256。兼容保留 `promptSummary`；旧 prompt 只有摘要时沿用原记录，不读取旧聊天补写。note 只保存助手回复的哈希，不复制完整回复正文。
 
-默认只把不超过 8 MiB 的文件内容写入 Git。更大的文件仍会在 notes 中记录哈希、大小和 P4 元数据。可通过 `CODEX_P4_DIFF_MAX_BLOB_BYTES` 调整阈值。
+默认把不超过 64 MiB 的 DLL 和不超过 8 MiB 的其他文件写入 Git。更大的文件仍会在 notes 中记录哈希、大小和 P4 元数据。可通过 `CODEX_P4_DIFF_MAX_BLOB_BYTES` 调整阈值。
 
 ## 查看提交记录
 

@@ -65,7 +65,7 @@ Git 收尾期间不长期占用 `.state.lock`。写入 committed/no-change/faile
 
 路径所有权只覆盖正在执行的回合。schema 8 记录使用默认十分钟的可续期租约，并要求 session、`activeTurnId`、回合状态、`before.json` 和 claim token 一致。registry 初始化时生成随机 epoch，每次新 claim 使用新的随机 token；`ownership.json` 损坏、删除、重建或被另一回合接管后，旧 manifest token 不可能被计数器 ABA 复用。状态只保存当前 owners，不保留随历史路径增长的 generation 表。Windows 用大小写无关 canonical key 判断同一路径，同时在记录中保留原始 casing。
 
-`PreToolUse` 在 `.state.lock` 内原子写入 claim token 和 `before.json` 预留项后立即释放共享锁。最多 8 MiB 的内容读取在 `before-locks/<path-hash>.lock` 下完成，不占用共享状态锁；完成后只短暂重取 `.state.lock` 合并元数据。同路径在预留项发布后已经受保护，无认领空窗；不同路径和不同会话不会因慢快照互相阻塞。快照失败或仅由 `PostToolUse` 发现的路径保留未知 before 元数据，最终只生成 partial `after-only-receipt`，不伪造 `/dev/null` patch。
+`PreToolUse` 在 `.state.lock` 内原子写入 claim token 和 `before.json` 预留项后立即释放共享锁。限额内的内容读取在 `before-locks/<path-hash>.lock` 下完成，不占用共享状态锁；完成后只短暂重取 `.state.lock` 合并元数据。同路径在预留项发布后已经受保护，无认领空窗；不同路径和不同会话不会因慢快照互相阻塞。快照失败或仅由 `PostToolUse` 发现的路径保留未知 before 元数据，最终只生成 partial `after-only-receipt`，不伪造 `/dev/null` patch。
 
 无法在 `.state.lock` 下确认归属或出现执行后冲突时会写 uncertainty 证据。每个 global/path scope 的 `summary.json` 只保留回答“某 before 时间之后是否出现 foreign writer”所需的两个最新不同 writer；scope 锁繁忙时只覆盖一个 unknown-writer `pending.json`。下一次成功读写先把它原子改名为唯一 `pending-merge-*.json`，再把匿名 marker 时间提升到本次压缩时刻并合并清理。原子取走之后写入的新 `pending.json` 不在本轮 cleanup 范围内，因此旧 writer 晚覆盖和 compactor/read-delete 竞态都不会漏掉证据；常态也不会为每次 timeout 永久累积文件。
 
@@ -77,7 +77,7 @@ Git 收尾期间不长期占用 `.state.lock`。写入 committed/no-change/faile
 - 上述回合还会在 `refs/codex-p4-diff/review/` 下保存独立的前后版本，不切换分支或改动主索引。从 note 或 `description-result.json` 读取 `reviewRefs`，用 `git diff <beforeRef> <afterRef>` 比较。首次接触即删除或改回父版本时，分支上没有该路径的差异，仍可在此查看。独立审阅创建失败会提示 `exact-review-unavailable`，保留分支提交、收据及可用的文本补丁。
 - Stop-time after 冻结失败时使用 `deferred-after-unavailable-receipt-only`，只保留 unknown after 收据，不从后来工作树补内容。
 - 目标路径已有 staged 内容时标记 `staged-receipt-only`，保留哈希、动作和 P4 元数据，但不把该路径的工作树内容写入回合树。
-- 超过 8 MiB 的文件默认只记录收据，不写入 Git blob。
+- DLL 超过 64 MiB、其他文件超过 8 MiB 时默认只记录收据。显式设置 CODEX_P4_DIFF_MAX_BLOB_BYTES 会覆盖两类阈值。超限收据单独标明原因，缺失快照或归属不确定时仍不采纳功能结论。
 - Shell 或工具目标不能完整静态解析时，回合标记 `auditCoverage=partial`，`coverageWarnings` 保存缺口代码；不会用猜测路径伪造精确快照。
 
 ## Git index 边界

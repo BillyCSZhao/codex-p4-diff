@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.2 - 2027-01-01
+
+- Follow Python after chained PowerShell path assignments. Treat literal Python input as data and track the destination of supported .NET file copies.
+- Capture project outputs declared by direct Python launches of UnrealBuildTool in Execute mode. Other subprocess writes can still be missed.
+- Raise the default DLL content limit to 64 MiB. Keep the 8 MiB default for other files and honor an explicit limit for all types. Identify size-only receipts separately from uncertain ownership.
+
 ## 0.9.1 - 2027-01-01
 
 - Track direct Python writes after PowerShell copies a value from a variable assigned earlier in the same command. Preserve the original command and its environment.

@@ -11,6 +11,11 @@ _TOKEN = re.compile(
     re.S | re.M,
 )
 _FILE = re.compile(r"\[(?:System\.)?IO\.File\]::(?:WriteAll(?:Text|Lines|Bytes)|AppendAll(?:Text|Lines))", re.I)
+_COPY = re.compile(r"\[(?:System\.)?IO\.File\]::Copy", re.I)
+_THROW_GUARD = re.compile(
+    r"""if[ \t]*\(([^{};\r\n\x60=&|#]+)\)[ \t]*\{[ \t]*throw[ \t]+(?:'[^'\r\n]*'|"[^"$\r\n\x60]*")[ \t]*\}[ \t]*\r?$""",
+    re.I | re.M,
+)
 _WRITERS = {"set-content", "add-content", "clear-content", "out-file"}
 _VAR = re.compile(r"\$\w+")
 _SAFE = re.compile(r"[\w .:/\\()+-]{1,4096}")
@@ -18,8 +23,17 @@ _SAFE = re.compile(r"[\w .:/\\()+-]{1,4096}")
 
 def _statements(command):
     parts = []
+    skip = 0
     for token in _TOKEN.finditer(command):
+        if token.start() < skip:
+            continue
         word = token[0]
+        if not parts and word.lower() == "if":
+            # Preserve bindings only across read-only checks that throw or fall through.
+            guard = _THROW_GUARD.match(command, token.start())
+            if guard and _readonly_test(guard[1]):
+                skip = guard.end()
+                continue
         if word in (";", "\n", "|"):
             if parts:
                 yield parts
@@ -33,6 +47,17 @@ def _statements(command):
             parts.append(token)
     if parts:
         yield parts
+
+
+def _readonly_test(test):
+    if any(marker in test for marker in ("++", "--", "$(", "::")):
+        return False
+    if re.fullmatch(r"Get-Process\s+[\w,]+(?:\s+-ErrorAction\s+SilentlyContinue)?", test, re.I):
+        return True
+    return all(re.fullmatch(
+        r"""(?:[()!]|!?\$\w+(?:\.(?:Hash|ExecutablePath|CommandLine|StartsWith))*|\.Hash|Test-Path|Get-FileHash|"""
+        r"""-LiteralPath|-eq|-ne|-or|-and|-not|'[^']*'|"[^"]*")""",
+        t[0], re.I) for t in _TOKEN.finditer(test))
 
 
 def _value(words, i, variables, depth=0, *, bare=False):
@@ -73,10 +98,11 @@ def _value(words, i, variables, depth=0, *, bare=False):
     return value, i
 
 
-def expand_writes(command: str, cwd: Path) -> str:
+def expand_writes(command: str, cwd: Path, warnings=None) -> str:
     """Substitute only proven destinations, never execute or return input to a shell."""
     variables = {"$pwd": str(cwd), "$pwd.path": str(cwd)}
     edits = []
+    copies = 0
     for parts in _statements(command):
         words = [m[0] for m in parts]
         op = words[0].lower()
@@ -93,7 +119,17 @@ def expand_writes(command: str, cwd: Path) -> str:
                     if end == len(words):
                         variables[op] = value
                 continue
-            if _FILE.fullmatch(op) and words[1:2] == ["("]:
+            if _COPY.fullmatch(op) and words[1:2] == ["("]:
+                _, i = _value(words, 2, variables)
+                if words[i:i + 1] != [","]:
+                    continue
+                path, end = _value(words, i + 1, variables)
+                if [w.lower() for w in words[end:]] not in ([")"], [",", "$true", ")"], [",", "$false", ")"]):
+                    continue
+                copies += 1
+                left = right = parts[0].start()
+                replacement = f"Set-Content -LiteralPath '{path}'; "
+            elif _FILE.fullmatch(op) and words[1:2] == ["("]:
                 path, end = _value(words, 2, variables)
                 if end >= len(words) or words[end] != "," or words[-1] != ")":
                     continue
@@ -130,6 +166,9 @@ def expand_writes(command: str, cwd: Path) -> str:
         except (ValueError, KeyError):
             continue
         edits.append((left, right, replacement))
+    if warnings is not None and "::copy" in command.lower():
+        if copies < sum(1 for t in _TOKEN.finditer(command) if _COPY.fullmatch(t[0])):
+            warnings.append("shell-copy-move-target-unresolved")
     chunks, start = [], 0
     for left, right, replacement in sorted(edits):
         chunks.extend((command[start:left], replacement))

@@ -169,8 +169,12 @@ def describe(report_path: Path, session_id: str, turn_id: str, changes: list[dic
             result["descriptionStatus"] = "non-chinese"
             return result
         result["reportValidation"] = "accepted"
+        # Only the archive writer can certify that size alone prevented a snapshot.
+        limited = [item["path"] for item in changes
+                   if item.get("historyState") == "receipt-only" and "sizeLimitBytes" in item]
         if check_archive and any(item.get("ownershipAttribution") != "exact"
-                or item.get("historyState") not in {"first-touch", "exact", "exact-delete", "baseline-drift"}
+                or (item.get("historyState") not in {"first-touch", "exact", "exact-delete", "baseline-drift"}
+                    and item["path"] not in limited)
                 or any(type(state.get("exists")) is not bool
                        or (state.get("exists") and not state.get("sha256"))
                        for state in (item["before"], item["after"])) for item in changes):
@@ -256,6 +260,7 @@ def save_result(ctx: Any, turn_id: str, record: dict[str, Any]) -> None:
         "description": record.get("changeDescription"),
         "reviewRefs": record.get("reviewRefs"),
         "files": [{**item, "ownershipAttribution": original.get("ownershipAttribution"),
+                   **({"sizeLimitBytes": original["sizeLimitBytes"]} if "sizeLimitBytes" in original else {}),
                    "historyState": original.get("historyState")}
                   for item, original in zip(diff_facts(record.get("files", [])),
                                             sorted(record.get("files", []), key=lambda item: item["path"]))],
@@ -264,8 +269,16 @@ def save_result(ctx: Any, turn_id: str, record: dict[str, Any]) -> None:
     })
 
 
+def size_notice(paths: list[str]) -> str:
+    names = "、".join(Path(p).name[:100] for p in paths[:2])
+    return f"{names}{'等' if len(paths) > 2 else ''}超过归档大小上限，仅保存哈希、大小及审计信息"
+
+
 def feedback(result: dict[str, Any]) -> str:
     messages = []
+    limited = result.get("sizeLimitedFiles") or []
+    if limited:
+        messages.append(size_notice(limited))
     if result.get("auditCoverage") == "partial":
         codes = (item.get("code") if isinstance(item, dict) else item
                  for item in result.get("coverageWarnings", []))
@@ -314,6 +327,9 @@ def body_lines(record: dict[str, Any]) -> list[str]:
             lines.append(f"  证据：{item['evidence']}")
     if report["limitations"]:
         lines.extend(["已知限制：", *[f"- {item}" for item in report["limitations"]]])
+    limited = [item["path"] for item in record.get("files", []) if "sizeLimitBytes" in item]
+    if limited:
+        lines.append(size_notice(limited))
     return [*lines, ""]
 
 

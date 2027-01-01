@@ -11,7 +11,7 @@ description: 在 P4 工程对应的固定本地 Git 分支中记录所有 Codex 
 - 一个有文件变化的用户回合对应一个自动本地 commit；关联子任务的写入并入该回合，保留实际 writer 身份；无变化时不创建空 commit。
 - commit 标题描述实际完成的改动；正文保存实际变更、分类验证、脱敏需求及必要追溯信息，精确文件哈希和大小保存在审计 note。
 - 完整审计收据保存在 `refs/notes/codex-p4-diff`，包含时间、P4 只读元数据、审计覆盖状态、恢复告警和可获取的精确文本补丁。
-- 默认提交不超过 8 MiB 的文件；更大的文件只记录哈希、大小和 P4 元数据。用 `CODEX_P4_DIFF_MAX_BLOB_BYTES` 调整阈值。
+- 默认提交不超过 64 MiB 的 DLL 和不超过 8 MiB 的其他文件；更大的文件只记录哈希、大小和 P4 元数据。用 `CODEX_P4_DIFF_MAX_BLOB_BYTES` 调整阈值。
 - 仓库不配置 remote，并用 `pre-push` 拒绝 push；不要发布到远程。
 - 从工程子目录启动时向上复用最近的插件 owned history；遇到更近的外来仓库或未知 `.git` 指针时停止，不穿透该边界。已知插件旧指针把所在目录确定为工程根，并沿用既有迁移规则。
 
@@ -32,7 +32,7 @@ description: 在 P4 工程对应的固定本地 Git 分支中记录所有 Codex 
 1. `SessionStart` 从当前目录向上寻找最近的 owned marker。按各级工程的外置路径配置解析历史目录，默认使用工程根。已有 `<historyRoot>/.git/codex-p4-diff/project.json` 时复用并通过只读查询验证其项目根、P4 client 和 server；nested cwd 继续使用父级 history/State，外来仓库或未知 `.git` 指针是不可穿透边界，已知插件旧指针则把所在目录确定为工程根。没有 marker 时才使用环境/P4V 发现并初始化。首次多 client 歧义或 owned identity 无法验证时显示 fail-open 审计告警，不建立错误账本，也不阻断正常工具操作。随后在 `.repo-setup.lock` 下安全迁移、初始化或验证插件拥有的 `.git`，检查固定分支、无 remote 和 push 阻断，并建立会话账本。
 2. `UserPromptSubmit` 先持久化真实请求并登记新回合，保存脱敏摘要、脱敏请求正文（最多 12,000 字符，明确标记截断）和 prompt SHA-256，再补偿未完成事务。登记锁超时时保留逐请求 pending，由该回合后续 Pre/Post/Stop 恢复；旧请求不能覆盖更新回合，子任务不能消费主回合请求。旧事务恢复失败不丢失当前请求。
    如果在回合中途启用 Hooks，插件会在没有其他活动回合时，根据带明确回合 ID 的主任务写入前事件临时登记，继续维护文件归属、补写报告和中断恢复。未确认归属的子任务单独归档。仍会提示 `unregistered-writer-turn`，启用前的写入和原始请求无法追溯。
-   在支持命令改写的宿主中，直接调用 Python 3.10+ 时会自动跟踪常见文件写入、改名和删除，每个进程最多 512 个目标。PowerShell 支持简单变量、字符串插值、Join-Path 和常见的 [IO.File] 写入。复杂命令、隔离解释器、原生扩展、子进程或外部工具可能漏记。已知输出可在命令开头用 `# codex-p4-write Project/Reports/result.json` 逐行补充。仅填写工程内具体文件的相对路径，含空格时也不加引号。
+   在支持命令改写的宿主中，直接调用 Python 3.10+ 时会自动跟踪常见文件写入、改名和删除，每个进程最多 512 个目标。PowerShell 支持简单变量、字符串插值、Join-Path 和常见的 [IO.File] 写入。支持用已赋值的变量拼接路径和常见的 [IO.File]::Copy。Python 直接调用 UnrealBuildTool 的 Execute 模式时可读取工程内不超过 1 MiB 的动作清单来记录产物。复杂命令、隔离解释器、原生扩展、子进程或外部工具可能漏记。已知输出可在命令开头用 `# codex-p4-write Project/Reports/result.json` 逐行补充。仅填写工程内具体文件的相对路径，含空格时也不加引号。
 3. `PreToolUse` 在 `apply_patch`、`Edit`、`Write` 或明确写入型 shell 工具执行前取得本地回合所有权，并在短共享状态锁内发布写入前清单预留项；文件内容改由“回合 + 路径”独立锁读取，再短暂合并元数据，不能让慢快照阻塞无关会话认领。shell 支持常见命名/位置参数、命令链、调用运算符、重定向、目录和通配符展开；动态、未解析或快照失败的目标写入 `partial` 覆盖告警，不猜测路径，也不阻断命令。
 4. `PostToolUse` 补记执行后才暴露的路径；写入前内容不可用时只生成 partial `after-only-receipt`，不得冒充新增、删除或精确文本补丁。不同 writer 的 uncertainty 证据压缩到有界 scope 摘要；timeout `pending.json` 在压缩时原子取走并提升匿名高水位，乱序覆盖或并发 cleanup 不得漏掉外来写入。
 5. `Stop` 优先恢复已有事务，否则比较前后状态，校验本回合专用变更报告，在全局固定分支串行创建一个 commit。`.project.lock` 有界等待，分阶段事务日志保证 ref、note 和 index 更新可幂等恢复；若事务创建前超时，在回合级 `.deferred-after.lock` 内只发布第一次 after 快照，再于 `.state.lock` 内验证并密封逐路径 ownership 归因。只有密封成功才释放旧回合认领；另一处理器仍在发布记录时保留认领和项目级恢复标记。冻结失败时只能生成 partial `deferred-after-unavailable-receipt-only`，不得回读后来工作树。Git 收尾完成后在短 `.state.lock` 内重新加载并合并最新 session，只清理本回合，不能覆盖并发新 prompt 或 ownership。主 index 的最终比较与原子替换持有 Git `index.lock`。目标路径原有 staged 内容保持不动并标为 `staged-receipt-only`；不相关或并发变化的 staged 内容同样保持不变。
@@ -79,7 +79,7 @@ Codex 原生 `Last turn` / “上一轮”卡由宿主的工具差异事件生�
 
 排查漏记时，分别核对原生卡、用户回合 `before.json`、子 writer 归属和 Git note；保留旧历史，不通过反复写回相同源码或编辑 Codex 私有数据库伪造差异。
 
-新提交的标题和说明使用中文。每个有实际改动的回合，在最终写入及子任务结束后、最终回复前，按 [提交描述流程](references/commit-descriptions.md) 运行 UserPromptSubmit 给出的 prepare 命令，阅读生成的差异上下文并填写 reportPath，再以相同参数运行 check 确认 reportReady=true。重新 prepare 后使用本次 context.template 的身份和 digest，不能保留过期值。报告覆盖全部已捕获改动，写清实际行为、原因、取舍、分类验证及限制。正文中分别保留原始需求和补充需求。技术证据和脱敏需求可保留原文。
+新提交的标题和说明使用中文。每个有实际改动的回合，在最终写入及子任务结束后、最终回复前，按 [提交描述流程](references/commit-descriptions.md) 单独运行 UserPromptSubmit 给出的 prepare 命令，不与其他命令拼接，阅读生成的差异上下文并填写 reportPath，再以相同参数运行 check 确认 reportReady=true。重新 prepare 后使用本次 context.template 的身份和 digest，不能保留过期值。报告覆盖全部已捕获改动，写清实际行为、原因、取舍、分类验证及限制。正文中分别保留原始需求和补充需求。技术证据和脱敏需求可保留原文。
 
 插件校验 session/turn、完整文件集合、前后内容摘要和归档归属。正常未冻结回合缺报告、报告无效或过期时，Stop 要求 AI 补齐后再结束，最多两次；精确匹配补写指令的宿主续跑继续归入原回合，不另建任务、不询问用户批准。每个新归档事务落地 `description-result.json`，回执显示状态及路径。报告已校验但归属不足时，标题只保留带“目标”标记的意图，事实报告不采纳实现或验证结论。恢复时缺少有效报告或补写耗尽时只记录文件事实，明确功能说明未完成。
 

@@ -1,6 +1,6 @@
 # Codex P4 Diff
 
-[简体中文](README.zh-CN.md) | Current release: [v0.9.1](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.9.1)
+[简体中文](README.zh-CN.md) | Current release: [v0.9.2](https://github.com/BillyCSZhao/codex-p4-diff/tree/v0.9.2)
 
 Codex P4 Diff records Codex changes as local Git history without modifying Perforce:
 
@@ -11,6 +11,14 @@ Codex P4 Diff records Codex changes as local Git history without modifying Perfo
 - Perforce is restricted to read-only queries.
 
 Recorded project history stays local. It has no remote and a `pre-push` hook blocks publication. This public repository distributes only the plugin source.
+
+## What's new in v0.9.2
+
+- Follow Python after chained PowerShell path assignments. Treat literal Python input as data and track the destination of supported .NET file copies.
+- Capture project outputs declared by direct Python launches of UnrealBuildTool in Execute mode. Other subprocess writes can still be missed.
+- Raise the default DLL content limit to 64 MiB. Keep the 8 MiB default for other files and honor an explicit limit for all types. Identify size-only receipts separately from uncertain ownership.
+
+The plugin reads project-local action manifests up to 1 MiB. Keep report commands separate from other shell commands. Review and trust all eight hooks after upgrading.
 
 ## What's new in v0.9.1
 
@@ -74,7 +82,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.9.1`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
+Confirm that `codex-p4-diff@billycszhao-plugins` reports version `0.9.2`. On Windows, use `codex.cmd` instead of `codex` if PowerShell execution policy blocks `codex.ps1`.
 
 Restart Codex, approve the plugin Hooks, open the P4 project, and create a new task. Existing tasks do not hot-load new Hook definitions.
 
@@ -92,7 +100,7 @@ Separate bounded OS-level locks have narrow responsibilities: `.repo-setup.lock`
 
 The commit subject is `[Codex] <actual behavior change>`. After the final writes and child tasks finish, the executing AI follows the Hook-provided `prepare` command, reads the final diff context, and fills the turn's dedicated report. The plugin binds the report to the final captured paths, actions, and hashes. A valid report with uncertain attribution supplies only a labeled goal. Missing, invalid, stale or incomplete reports fall back to file facts after any applicable repair attempts. The plugin never substitutes conversation prose or assumes verification passed. A hash match establishes association with the captured diff, not the truth of every natural-language claim. Partial audit coverage remains visible.
 
-Files up to 8 MiB are eligible for commit content. Larger files retain hashes, sizes, and P4 metadata in the Git note without adding the full blob. Set `CODEX_P4_DIFF_MAX_BLOB_BYTES` to change the threshold.
+By default, Git stores DLLs up to 64 MiB and other files up to 8 MiB. Larger files retain hashes, sizes, and P4 metadata in the Git note without adding the full blob. Set `CODEX_P4_DIFF_MAX_BLOB_BYTES` to change the threshold.
 
 Each new commit body contains the reason, actual changes with file references, optional decisions and limitations, separate verification categories, the redacted original `Request`, report status and source, diff digest, and session/turn IDs. For example, use “Fix handle selection priority” as the title; put “build passed; manual interaction not run” under verification. Exact file hashes, sizes, P4 metadata, and patches remain in the note. Read it with:
 
@@ -157,7 +165,7 @@ codex plugin add codex-p4-diff@billycszhao-plugins
 codex plugin list --json
 ```
 
-Confirm that the installed version is `0.9.1`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
+Confirm that the installed version is `0.9.2`. If `plugin add` reports that the plugin is already installed or the listed version remains older, reinstall only this public plugin:
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins
@@ -169,7 +177,7 @@ Restart Codex, approve the updated Hooks, and create a new task. Do not remove a
 
 Copyable update request for another Codex task:
 
-> Update codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to the latest release (v0.9.1 or newer). Wait for active writes to finish and verify the source and installed version. Refresh only this marketplace. If pinned to an old tag, verify the source and switch it to main in the same repository. Reinstall only this public plugin if needed. Preserve personal copies, other plugins, local Git history, State and external mappings. Avoid enabling duplicate hooks. Verify the installed version and use Doctor with initialize=False for my existing P4 history. Report the history path and hook trust status. Remind me to restart Codex, review and trust all eight hooks and start a new task.
+> Update codex-p4-diff@billycszhao-plugins from https://github.com/BillyCSZhao/codex-p4-diff to the latest release (v0.9.2 or newer). Wait for active writes to finish and verify the source and installed version. Refresh only this marketplace. If pinned to an old tag, verify the source and switch it to main in the same repository. Reinstall only this public plugin if needed. Preserve personal copies, other plugins, local Git history, State and external mappings. Avoid enabling duplicate hooks. Verify the installed version and use Doctor with initialize=False for my existing P4 history. Report the history path and hook trust status. Remind me to restart Codex, review and trust all eight hooks and start a new task.
 
 ```powershell
 codex plugin remove codex-p4-diff@billycszhao-plugins

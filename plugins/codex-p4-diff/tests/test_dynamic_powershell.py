@@ -10,6 +10,18 @@ from codex_p4_powershell import expand_writes
 
 
 class PowerShellWritesTest(unittest.TestCase):
+    def test_copy_destination_after_readonly_guards(self):
+        cmd = ("$root='bin';$src=\"$root/src\";$out=\"$root/backup.dll\"\n"
+               "if((Get-FileHash -LiteralPath $src).Hash -ne 'abc'){throw 'wrong file'}\n"
+               "if(Test-Path -LiteralPath $out){throw 'exists'}\n"
+               "[System.IO.File]::Copy($src,$out,$false)\n[IO.File]::Copy('new','deployed.dll')")
+        self.assertEqual(self.targets(cmd), ["bin/backup.dll", "deployed.dll"])
+        for unknown in ("if($a){$x='other'}", "if((Set-Location somewhere)){throw 'no'}", "$x=$missing"):
+            analysis = audit.analyze_shell_command(SimpleNamespace(project_root=ROOT),
+                "$x='wrong';" + unknown + "\n[IO.File]::Copy('source',$x,$true)", ROOT)
+            self.assertFalse(analysis.paths)
+            self.assertIn("shell-copy-move-target-unresolved", analysis.warnings)
+
     def targets(self, command):
         analysis = audit.analyze_shell_command(SimpleNamespace(project_root=ROOT), command, ROOT)
         return [p.relative_to(ROOT).as_posix() for p in analysis.paths]
