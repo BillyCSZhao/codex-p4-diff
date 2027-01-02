@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.1 - 2027-01-02
+
+- Capture edits made after a completed Stop under the same host turn ID in a linked commit with its own snapshots, report and audit note.
+- Keep read-only calls and duplicate stops from reporting late writes or picking up unrelated changes. Accept outstanding child observations while the parent waits.
+
 ## 1.0.0 - 2027-01-01
 
 - Add opt-in Windows MSBuild tracking and NTFS file ID checks for PowerShell tool calls and child processes.

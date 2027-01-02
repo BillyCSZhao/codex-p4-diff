@@ -410,6 +410,7 @@ def session_structure_is_valid(session: Any) -> bool:
                 retry_count is not None
                 and (type(retry_count) is not int or retry_count < 0)
             )
+            or not isinstance(turn.get("openCalls", {}), dict)
             or not isinstance(coverage, list)
             or any(not isinstance(item, str) for item in coverage)
         ):
@@ -466,6 +467,38 @@ def normalize_turn_id(ctx: AuditContext, event: dict[str, Any], session: dict[st
     return f"turn-{int(time.time() * 1000)}"
 
 
+def turn_is_sealed(ctx: AuditContext, session: dict[str, Any], turn: str) -> bool:
+    return (session.get("turns", {}).get(turn, {}).get("status") in {"committed", "no-changes"}
+            or io_path(transaction_path(ctx, turn)).is_file()
+            or io_path(deferred_after_record_path(ctx, turn)).is_file())
+
+
+def resume_sealed_turn(ctx: AuditContext, session: dict[str, Any], physical: str, *, prompt: bool = False) -> str:
+    """A fresh prompt or Pre can reuse a host ID. Never reopen a sealed manifest."""
+    aliases = session.setdefault("descriptionContinuations", {})
+    previous = aliases.get(physical, physical)
+    turns = session["turns"]
+    if not turn_is_sealed(ctx, session, previous):
+        return previous
+    if turns.get(previous, {}).get("status") not in {"committed", "no-changes"}:
+        # A frozen transaction still waiting for index sync is recovered by its own ID.
+        queue_turn_recovery(ctx, session, previous, "pending-finalization")
+    # Keep the ID bounded even across many resumptions. The note retains the chain.
+    current = "resume-" + os.urandom(16).hex()
+    turns[current] = {"status": "active", "startedAt": utc_now(),
+                      "parentTurnId": previous, "auditRole": "continuation"}
+    aliases[physical] = current
+    if prompt:
+        return current  # register_prompt_locked selects the active prompt by arrival time.
+    if session.get("activeTurnId") in (None, previous):
+        session["activeTurnId"] = current
+        session["status"] = "active"
+    else:
+        # A late Pre must not take a different prompt's active slot.
+        session.setdefault("pendingRecoveryTurnIds", []).append(current)
+    return current
+
+
 def route_writer_turn(
     ctx: AuditContext, event: dict[str, Any], session: dict[str, Any]
 ) -> str:
@@ -501,6 +534,7 @@ def route_writer_turn(
         active_tools = writer.setdefault("activeTools", {})
         pinned = active_tools.pop(call_id, None) if event.get("hook_event_name") == "PostToolUse" else None
         if pinned:
+            event["_pinnedChildTurn"] = pinned
             # A tool that began in an old turn must finish against its original before.
             audit_turn = pinned
         elif (
@@ -531,7 +565,24 @@ def route_writer_turn(
             "turnId": writer_turn, "agentId": writer.get("agentId"),
         }
     else:
-        audit_turn = session.get("descriptionContinuations", {}).get(writer_turn, writer_turn) or normalize_turn_id(ctx, {}, session)
+        if event.get("hook_event_name") == "PreToolUse" and event.get("turn_id") and not agent_id:
+            audit_turn = resume_sealed_turn(ctx, session, writer_turn)
+        else:
+            audit_turn = (session.get("descriptionContinuations", {}).get(writer_turn, writer_turn)
+                          or normalize_turn_id(ctx, {}, session))
+        # Only a Post paired with a new Pre belongs to this segment. Old callbacks
+        # can carry the same physical turn ID and a different tool ID.
+        segment = turns.get(audit_turn, {})
+        if segment.get("auditRole") == "continuation":
+            call = str(event.get("tool_use_id") or "")
+            if event.get("hook_event_name") == "PreToolUse":
+                segment.setdefault("openCalls", {})[call] = writer_turn
+            elif event.get("hook_event_name") == "PostToolUse":
+                calls = segment.get("openCalls", {})
+                if calls.get(call) == writer_turn:
+                    del calls[call]
+                else:
+                    event["_staleContinuationPost"] = True
         event["_codexP4DiffWriter"] = {"turnId": writer_turn or audit_turn, "agentId": None}
         if audit_turn != active and audit_turn not in turns:
             turns[audit_turn] = {
@@ -4419,6 +4470,7 @@ def retry_previous_turn(ctx: AuditContext, next_turn_id: str | None) -> dict[str
                     "hook_event_name": "Stop",
                     "session_id": candidate_ctx.session_id,
                     "turn_id": previous,
+                    "_codexP4DiffAuditTurnId": previous,
                     "_historyLockWaitSeconds": TOOL_LOCK_WAIT_SECONDS,
                 },
             )
@@ -4461,12 +4513,12 @@ def register_prompt_locked(ctx: AuditContext, session: dict[str, Any], pending: 
         gate.pop("promptSha256", None)
         session["lastPromptReceivedNs"] = max(pending["receivedNs"], session.get("lastPromptReceivedNs", 0))
         return active
-    if (state.get("status") == "active"
-            and session.get("descriptionContinuations", {}).get(turn_id) == active):
-        turn_id = active
     turns = session.setdefault("turns", {})
-    if turns.get(turn_id, {}).get("status") in {"committed", "no-changes"}:
-        return turn_id
+    if pending["receivedNs"] < session.get("lastPromptReceivedNs", 0):
+        previous = session.get("descriptionContinuations", {}).get(turn_id, turn_id)
+        if turn_is_sealed(ctx, session, previous):
+            return previous
+    turn_id = resume_sealed_turn(ctx, session, turn_id, prompt=True)
     record["turnId"] = turn_id
     request_text = record["requestText"]
     previous = read_json_if_exists(prompt_record_path(ctx, turn_id), {})
@@ -4563,7 +4615,8 @@ def prepare_tool(ctx: AuditContext, event: dict[str, Any], *, runtime=False, mon
         return 0
     try:
         with project_lock(
-            ctx.state_root, lock_name=".state.lock", wait_seconds=TOOL_LOCK_WAIT_SECONDS
+            ctx.state_root, lock_name=".state.lock",
+            wait_seconds=2.0 if event.get("_resumeRetry") else TOOL_LOCK_WAIT_SECONDS
         ):
             session = load_session(ctx)
             recover_pending_prompt_locked(ctx, event, session)
@@ -4588,6 +4641,9 @@ def prepare_tool(ctx: AuditContext, event: dict[str, Any], *, runtime=False, mon
     except ProjectLockTimeout:
         session = load_session(ctx)
         turn_id = normalize_turn_id(ctx, event, session)
+        if turn_is_sealed(ctx, session, turn_id) and not event.get("_resumeRetry"):
+            event["_resumeRetry"] = True
+            return prepare_tool(ctx, event, runtime=runtime, monitor=monitor)
         warning = "state-lock-timeout-unowned"
         warnings = sorted(set([*analysis.warnings, warning]))
         event["_codexP4DiffWarnings"] = warnings
@@ -4597,6 +4653,8 @@ def prepare_tool(ctx: AuditContext, event: dict[str, Any], *, runtime=False, mon
             paths,
             global_scope=(runtime or analysis.mutating) and not paths,
         )
+        if turn_is_sealed(ctx, session, turn_id):
+            return 0
         record_coverage_warnings(ctx, session, turn_id, event, warnings)
         manifest_path = before_manifest_path(ctx, turn_id)
         manifest = load_before_manifest(ctx, turn_id)
@@ -4672,12 +4730,16 @@ def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
             session = load_session(ctx)
             recover_pending_prompt_locked(ctx, event, session)
             turn_id = route_writer_turn(ctx, event, session)
-            if observed is not None and (event.get("_observerTurn", turn_id) != turn_id
-                    or session["turns"].get(turn_id, {}).get("status") != "active"
-                    or io_path(transaction_path(ctx, turn_id)).exists()):
-                warnings.append("observed-late-tool")
-                write_uncertainty_markers(ctx, turn_id, paths)
-                record_coverage_warnings(ctx, session, turn_id, event, warnings)
+            status = session["turns"].get(turn_id, {}).get("status")
+            waiting = status == "awaiting-child-tools" and event.get("_pinnedChildTurn") == turn_id
+            if (event.get("_staleContinuationPost") or event.get("_observerTurn", turn_id) != turn_id
+                    or (observed is not None and status != "active" and not waiting)
+                    or turn_is_sealed(ctx, session, turn_id)):
+                # An empty tracker result is not evidence of a write. Never attach
+                # a late callback to another segment or change a sealed receipt.
+                if observed:
+                    warnings.append("observed-late-tool")
+                    write_uncertainty_markers(ctx, event.get("_observerTurn", turn_id), paths)
                 save_session(ctx, session)
                 return 0
             if runtime:
@@ -4773,6 +4835,8 @@ def finish_tool(ctx: AuditContext, event: dict[str, Any]) -> int:
             paths,
             global_scope=(runtime or analysis.mutating) and not paths,
         )
+        if turn_is_sealed(ctx, session, turn_id):
+            return 0
         record_coverage_warnings(ctx, session, turn_id, event, warnings)
         manifest_path = before_manifest_path(ctx, turn_id)
         manifest = load_before_manifest(ctx, turn_id)
@@ -4978,6 +5042,10 @@ def _finalize_turn(ctx: AuditContext, event: dict[str, Any]) -> dict[str, Any]:
         if turn_state.get("status") == "committed":
             return finish_already_committed_turn(ctx, turn_id)
         transaction = load_turn_transaction(ctx, session, turn_id)
+        if transaction is None and turn_state.get("status") == "no-changes":
+            return {"status": "no-changes", "branch": ctx.branch, "historyRoot": str(ctx.history_root),
+                    "auditCoverage": turn_state.get("auditCoverage", "exact"),
+                    "coverageWarnings": coverage_warnings(ctx, turn_id)}
         if transaction is not None:
             commit, audit_path, summary_record = resume_turn_transaction(
                 ctx, turn_id, transaction
@@ -5367,7 +5435,7 @@ def handle_event(event: dict[str, Any]) -> dict[str, Any] | None:
             if recovery.get("status") == "recovery-blocked-index-lock":
                 suffix = f"；{recovery['pendingCount']} 个历史回合待恢复，Git index 锁仍被占用，本次未重复重试"
         guide = Path(__file__).resolve().parent.parent / "references" / "commit-descriptions.md"
-        command = python_writes.report_command(ctx, turn_id)
+        command = python_writes.report_command(ctx, event.get("turn_id") or turn_id)
         return additional_context(event_name,
             f"本回合将在有文件变化时自动提交本地 Git：{turn_id}{suffix}。"
             "常规 Python 脚本自动记录实际写入。外部程序等无法观察的输出可用命令开头的 # codex-p4-write 工程相对路径 补充。"

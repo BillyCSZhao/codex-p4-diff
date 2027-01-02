@@ -346,6 +346,7 @@ def body_lines(record: dict[str, Any]) -> list[str]:
 def prepare(ctx: Any, turn_id: str) -> dict[str, Any]:
     import codex_p4_audit as audit
 
+    turn_id = audit.normalize_turn_id(ctx, {"turn_id": turn_id}, audit.load_session(ctx))
     audit.observe.flush(audit, ctx, turn_id)
     with audit.project_lock(ctx.state_root, lock_name=".state.lock"):
         session = audit.load_session(ctx)

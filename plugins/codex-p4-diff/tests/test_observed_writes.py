@@ -33,6 +33,90 @@ class ObservationTests(DescriptionWorkflowBase):
         return dict(hook_event_name="PreToolUse", tool_name="Bash", turn_id="parent",
                     tool_use_id="call", cwd=str(self.project), tool_input={"command": command})
 
+    def test_sealed_turn_continues_with_its_own_report_and_snapshot(self):
+        self.write("local.cpp", "first\n")
+        self.report()
+        first = self.finalize(self.ctx, "parent")["commit"]
+        old = audit.transaction_path(self.ctx, "parent").read_bytes()
+        note = self.receipt(first)
+        self.start_turn(self.ctx, "parent", "继续修改现有文件")
+        self.write("local.cpp", "second\n")
+        self.write("next.cpp", "added\n")
+        # A Post from before the first Stop must not claim a new path.
+        late = dict(hook_event_name="PostToolUse", turn_id="parent", tool_name="Write",
+                    tool_use_id="previous", tool_input={"file_path": str(self.project / "old.cpp")})
+        self.assertEqual(audit.finish_tool(self.ctx, late), 0)
+        path = self.report()
+        prepared = audit.description.prepare(self.ctx, "parent")
+        self.assertTrue(prepared["reportReady"])
+        second = self.finalize(self.ctx, "parent")["commit"]
+        self.assertNotEqual(first, second)
+        result = self.receipt(second)
+        self.assertEqual(result["parentTurnId"], "parent")
+        self.assertEqual(result["requestText"], "继续修改现有文件")
+        self.assertEqual(path.parent, audit.turn_root(self.ctx, result["turnId"]))
+        self.assertEqual(result["descriptionStatus"], "accepted")
+        self.assertIn("-first", result["textPatch"])
+        self.assertEqual(self.git("show", "HEAD:local.cpp"), (self.project / "local.cpp").read_bytes())
+        self.assertEqual(self.git("show", "HEAD:next.cpp"), (self.project / "next.cpp").read_bytes())
+        self.assertEqual(self.finalize(self.ctx, "parent")["status"], "already-committed")
+        self.assertEqual(audit.transaction_path(self.ctx, "parent").read_bytes(), old)
+        self.assertEqual(self.receipt(first), note)
+
+    def test_empty_stop_is_sealed_and_cannot_capture_an_external_edit(self):
+        path = self.project / "stable.cpp"
+        path.write_bytes(b"before")
+        self.write(path.name, "before")
+        self.assertEqual(self.finalize(self.ctx, "parent")["status"], "no-changes")
+        path.write_bytes(b"external")
+        self.assertEqual(self.finalize(self.ctx, "parent")["status"], "no-changes")
+        self.write(path.name, "new")
+        self.report()
+        result = self.finalize(self.ctx, "parent")
+        self.assertIn("-external", self.receipt(result["commit"])["textPatch"])
+
+    def test_waiting_for_child_accepts_only_the_pinned_observation(self):
+        pre = dict(self.event("external"), turn_id="child", agent_id="agent")
+        audit.prepare_tool(self.ctx, dict(pre), runtime=True, monitor=True)
+        self.assertEqual(self.finalize(self.ctx, "parent")["status"], "awaiting-child-tools")
+        path = self.project / "child.txt"
+        path.write_bytes(b"child")
+        post = dict(pre, hook_event_name="PostToolUse", _observerTurn="parent")
+        base = dict(exists=False, captured=True, path=path.name, recordedEpoch=0)
+        with patch.object(observe, "collect", return_value={path: (base, audit.sha256_bytes(b"child"))}):
+            self.assertEqual(audit.finish_tool(self.ctx, post), 1)
+        self.assertNotIn("observed-late-tool", post["_codexP4DiffWarnings"])
+        result = self.finalize(self.ctx, "parent")
+        self.assertEqual(result["status"], "committed")
+        self.assertEqual(self.git("show", "HEAD:child.txt"), b"child")
+
+    def test_delayed_empty_observation_does_not_warn_or_reopen(self):
+        self.write("local.cpp", "before")
+        first = self.finalize(self.ctx, "parent")["commit"]
+        post = dict(self.event("Get-Content local.cpp"), hook_event_name="PostToolUse")
+        with patch.object(observe, "collect", return_value={}):
+            self.assertEqual(audit.finish_tool(self.ctx, post), 0)
+        self.assertFalse(post["_codexP4DiffWarnings"])
+        self.assertIsNone(audit.load_session(self.ctx)["activeTurnId"])
+        self.assertEqual(self.finalize(self.ctx, "parent")["commit"], first)
+
+    def test_index_sync_pending_recovers_original_after_continuation(self):
+        self.write("first.txt", "first")
+        self.report()
+        with patch.object(audit, "sync_main_index_safely", side_effect=audit.IndexLockBusy("busy")):
+            original = self.finalize(self.ctx, "parent")
+        self.assertEqual(original["status"], "index-sync-pending")
+        self.write("second.txt", "second")
+        self.report()
+        second = self.finalize(self.ctx, "parent")
+        self.assertEqual(second["status"], "committed")
+        recovered = audit.retry_previous_turn(self.ctx, None)
+        self.assertEqual(recovered["commit"], original["commit"])
+        self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), second["commit"])
+        self.assertEqual(self.git("show", "HEAD:first.txt"), b"first")
+        self.assertEqual(self.git("show", "HEAD:second.txt"), b"second")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), b"")
+
     def test_scope(self):
         event = self.event("Write-Output 'hello'")
         self.assertFalse(observe.eligible(self.ctx, event))
@@ -106,9 +190,30 @@ class WindowsTrackerTests(DescriptionWorkflowBase):
         else:
             audit.handle_event(post)
         self.assertFalse(folder.exists())
-        files = audit.load_before_manifest(self.ctx, "parent")["files"]
+        turn = audit.normalize_turn_id(self.ctx, event, audit.load_session(self.ctx))
+        files = audit.load_before_manifest(self.ctx, turn)["files"]
         self.assertNotIn("someone-else.txt", files)
         return files
+
+    def test_sealed_reader_then_isolated_process_writes_on_same_host_turn(self):
+        self.write("old.txt", "before")
+        self.report()
+        first = self.finalize(self.ctx, "parent")["commit"]
+        self.assertFalse(self.run_tool("Get-Content -LiteralPath ./old.txt"))
+        reader = self.finalize(self.ctx, "parent")
+        self.assertEqual(reader["status"], "no-changes")
+        self.assertEqual(reader["auditCoverage"], "exact")
+        self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), first)
+        files = self.run_tool("""& python -I -S -c "from pathlib import Path;Path('old.txt').write_bytes(b'after');Path('new'+str(7)+'.txt').write_bytes(b'new')" """, early=True)
+        self.assertEqual(set(files), {"old.txt", "new7.txt"})
+        self.report()
+        result = self.finalize(self.ctx, "parent")
+        self.assertEqual(result["status"], "committed")
+        self.assertEqual(result["auditCoverage"], "exact")
+        self.assertEqual(self.git("show", "HEAD:old.txt"), b"after")
+        self.assertEqual(self.git("show", "HEAD:new7.txt"), b"new")
+        self.assertEqual(self.git("rev-list", "--count", first + "..HEAD").strip(), b"1")
+        self.assertIn("-before", self.receipt(result["commit"])["textPatch"])
 
     def test_isolated_interpreter_rename_delete_and_real_original(self):
         names = ("exists.cpp", "old.dat", "remove.me")
